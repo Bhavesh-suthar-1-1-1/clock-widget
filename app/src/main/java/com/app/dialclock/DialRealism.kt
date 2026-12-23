@@ -1,106 +1,5 @@
 package com.app.dialclock
 
-/*
- * DialRealism.kt  -  makes the Dial widget look like a real watch.
- *
- * ADD this file next to DialRenderer.kt, then make the 7 small edits below.
- * Do not change anything else.
- *
- * ---------------------------------------------------------------
- * EDIT 1  Dial.kt  ->  DialSettings: add one field at the end
- * ---------------------------------------------------------------
- *     val minuteTrack: Boolean = true,
- *     val strap: Boolean = true
- *
- * Dial.kt -> DialPrefs: add a key and read it
- *     const val KEY_STRAP = "strap"
- *     ...inside settings():   strap = p.getBoolean(KEY_STRAP, true)
- *
- * ---------------------------------------------------------------
- * EDIT 2  MainActivity.kt  ->  SettingsScreen, inside the "Look" Column,
- *         add one more toggle:
- * ---------------------------------------------------------------
- *     SettingToggle("Watch strap", "Leather strap above and below the case", settings.strap) {
- *         DialPrefs.setSetting(ctx, DialPrefs.KEY_STRAP, it); onChanged()
- *     }
- *
- * ---------------------------------------------------------------
- * EDIT 3  SKIP THIS ONE. The new render() is in DialShape.kt (EDIT E) and already
- *         includes the strap and grain. Use that instead.
- *         (old text, ignore:) render(): wrap the drawing
- * ---------------------------------------------------------------
- *     val c = Canvas(bmp)
- *     if (opts.strap) {                                   // NEW
- *         DialRealism.drawStrap(c, sizePx, DialRealism.strapColor(dial))
- *         c.save()
- *         c.scale(DialRealism.BODY_SCALE, DialRealism.BODY_SCALE, sizePx / 2f, sizePx / 2f)
- *     }
- *     if (opts.shadow) drawDropShadow(c, dial, sizePx)
- *     ... (everything stays the same) ...
- *     drawInnerShadow(c, dial, sizePx, faceR)
- *     DialRealism.drawGrain(c, facePath(dial, sizePx, faceR), sizePx)   // NEW
- *     if (opts.glass) { ... }
- *     if (opts.strap) c.restore()                         // NEW (just before "return bmp")
- *
- * ---------------------------------------------------------------
- * EDIT 4  DialRenderer.kt  ->  drawCase(): real lugs
- * ---------------------------------------------------------------
- *  a) DELETE the block that starts with the comment
- *       // Lugs, top and bottom (no strap, just the case lugs)
- *     (the 5 lines: lugW, lugH, lugR and the two c.drawRoundRect calls).
- *     Keep the crown code below it.
- *  b) INSERT this line right after the `val faceR = size * FACE_R_FRAC` line (v3.5: was 0.385f)
- *     in drawCase (so it is drawn BEFORE the case and the case covers the lug roots):
- *       DialRealism.drawLugs(c, size, lugPaint.color)
- *
- * ---------------------------------------------------------------
- * EDIT 5  DialRenderer.kt  ->  drawAnalog(): hands
- * ---------------------------------------------------------------
- *  DELETE everything from the comment "// Hands" down to and including
- *     val dot = Paint(...); c.drawCircle(cx, cy, size / 90f, dot)
- *  and put this instead:
- *
- *     val thin = dial.numerals == Numerals.DOTS || dial.numerals == Numerals.KANJI
- *     DialRealism.drawHands(
- *         c, cx, cy, r, size, time,
- *         handColor = dial.hands,
- *         secondColor = if (dial.accent == dial.hands) 0xFFC62828.toInt() else dial.accent,
- *         showSecond = opts.secondHand,
- *         hours24 = dial.hours24, thin = thin,
- *         lume = !dial.glow && Color.luminance(dial.face) < 0.3f,
- *         glow = dial.glow
- *     )
- *
- * ---------------------------------------------------------------
- * EDIT 6  DialRenderer.kt  ->  same idea in the other 3 round/photo dials
- *         (delete their "// Hands" block + the final centre c.drawCircle, add one call)
- * ---------------------------------------------------------------
- *   drawMoon:        DialRealism.drawHands(c, cx, cy, r, size, time, Color.WHITE, dial.accent, opts.secondHand)
- *   drawFrenchOval:  DialRealism.drawHands(c, cx, cy, r, size, time, dial.accent, dial.accent, opts.secondHand)
- *   drawSemper:      DialRealism.drawHands(c, cx, cy, r, size, time, dial.hands, dial.accent, opts.secondHand)
- *
- * ---------------------------------------------------------------
- * EDIT 7  DialRenderer.kt  ->  drawAnalog(): date window no longer hits the numbers
- * ---------------------------------------------------------------
- *  a) In the "Date window" block, change the three size lines to:
- *         val w = r * 0.30f
- *         val h = r * 0.21f
- *     and replace both  r * 0.52f  in that block with  r * 0.46f
- *  b) In the Numerals.FRENCH branch, the red minute numbers loop:
- *         for (m in 1..12) {
- *             if (dial.dateAt != 0 && opts.dateWindow && m == dial.dateAt) continue   // NEW
- *             ...
- *
- * ---------------------------------------------------------------
- * ALSO (not code): in widget updateAll() change
- *     .coerceIn(240, 480)   ->   .coerceIn(360, 720)
- * so the picture is sharper on big widgets.
- *
- * NOTE: the red second hand can only show the time at the moment of each
- * minute update, so on the widget it will always sit at 12. Turn "Second hand"
- * OFF in Settings (or set its default to false) until the widget can tick faster.
- */
-
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.BlurMaskFilter
@@ -113,12 +12,11 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
-import android.graphics.RectF
+import android.graphics.RadialGradient
 import android.graphics.Shader
 import java.util.Calendar
 import kotlin.math.cos
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.sin
 
 object DialRealism {
@@ -133,113 +31,171 @@ object DialRealism {
         (Color.blue(color) * f).toInt().coerceIn(0, 255)
     )
 
+    private fun lighten(color: Int, f: Float): Int = Color.argb(
+        Color.alpha(color),
+        (Color.red(color) + (255 - Color.red(color)) * f).toInt().coerceIn(0, 255),
+        (Color.green(color) + (255 - Color.green(color)) * f).toInt().coerceIn(0, 255),
+        (Color.blue(color) + (255 - Color.blue(color)) * f).toInt().coerceIn(0, 255)
+    )
+
     // ---------------------------------------------------------------- hands
 
-    /** One tapered hand (0 deg = 12 o'clock) with a short counterweight tail and a soft shadow. */
+    /** Faceted horological hand (0 deg = 12 o'clock) with a counterweight tail, dual-facet bevel, and crisp shadow. */
     private fun drawTapered(
         c: Canvas, cx: Float, cy: Float, angleDeg: Double,
         length: Float, baseW: Float, tail: Float,
         color: Int, size: Int, lume: Boolean, glow: Boolean
     ) {
         val m = Matrix().apply { setRotate(angleDeg.toFloat(), cx, cy) }
-        val tipW = baseW * 0.28f
+        val tipW = baseW * 0.22f
+        val shoulderY = cy - length * 0.08f
         val body = Path().apply {
-            moveTo(cx - baseW * 0.42f, cy + tail)
-            lineTo(cx - baseW / 2f, cy)
+            moveTo(cx - baseW * 0.36f, cy + tail)
+            lineTo(cx - baseW * 0.54f, shoulderY)
             lineTo(cx - tipW / 2f, cy - length)
+            lineTo(cx, cy - length * 1.02f)
             lineTo(cx + tipW / 2f, cy - length)
-            lineTo(cx + baseW / 2f, cy)
-            lineTo(cx + baseW * 0.42f, cy + tail)
+            lineTo(cx + baseW * 0.54f, shoulderY)
+            lineTo(cx + baseW * 0.36f, cy + tail)
             close()
         }
         body.transform(m)
 
-        // Shadow always falls bottom-right (light from top-left). Glow dials get a coloured halo instead.
-        val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        // Directional drop shadow (light from top-left), or colored halo on Neon.
+        val shadow = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             if (glow) {
-                this.color = Color.argb(170, Color.red(color), Color.green(color), Color.blue(color))
-                maskFilter = BlurMaskFilter(size / 45f, BlurMaskFilter.Blur.NORMAL)
+                this.color = Color.argb(185, Color.red(color), Color.green(color), Color.blue(color))
+                maskFilter = BlurMaskFilter(max(size / 38f, 2f), BlurMaskFilter.Blur.NORMAL)
             } else {
-                this.color = Color.argb(80, 0, 0, 0)
-                maskFilter = BlurMaskFilter(max(size / 300f, 1f), BlurMaskFilter.Blur.NORMAL)
+                this.color = Color.argb(95, 0, 0, 0)
+                maskFilter = BlurMaskFilter(max(size / 220f, 1.2f), BlurMaskFilter.Blur.NORMAL)
             }
         }
         c.save()
-        if (!glow) c.translate(size / 260f, size / 220f)
+        if (!glow) c.translate(size / 220f, size / 180f)
         c.drawPath(body, shadow)
         c.restore()
 
-        c.drawPath(body, Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color })
+        // Base fill
+        c.drawPath(body, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { this.color = color })
 
         if (lume) {
-            // Luminous strip on the outer part of the hand
-            fun widthAt(t: Float) = (baseW + (tipW - baseW) * t) * 0.45f
-            val w0 = widthAt(0.30f)
-            val w1 = widthAt(0.92f)
+            // Luminous Super-LumiNova channel along the outer blade
+            fun widthAt(t: Float) = (baseW + (tipW - baseW) * t) * 0.42f
+            val w0 = widthAt(0.28f)
+            val w1 = widthAt(0.90f)
             val strip = Path().apply {
-                moveTo(cx - w0 / 2f, cy - length * 0.30f)
-                lineTo(cx - w1 / 2f, cy - length * 0.92f)
-                lineTo(cx + w1 / 2f, cy - length * 0.92f)
-                lineTo(cx + w0 / 2f, cy - length * 0.30f)
+                moveTo(cx - w0 / 2f, cy - length * 0.28f)
+                lineTo(cx - w1 / 2f, cy - length * 0.90f)
+                lineTo(cx, cy - length * 0.93f)
+                lineTo(cx + w1 / 2f, cy - length * 0.90f)
+                lineTo(cx + w0 / 2f, cy - length * 0.28f)
                 close()
             }
             strip.transform(m)
-            c.drawPath(strip, Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = 0xFFEAF5C8.toInt() })
+            c.drawPath(strip, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                this.color = 0xFFEAF6C4.toInt()
+                setShadowLayer(max(size / 180f, 1f), 0f, 0f, Color.argb(90, 220, 255, 160))
+            })
         } else {
-            // Thin light ridge down the middle gives the hand a bevelled look
+            // Dual-facet Dauphine bevel: left facet catches light, right facet falls into subtle shade
+            val leftFacet = Path().apply {
+                moveTo(cx, cy + tail * 0.9f)
+                lineTo(cx - baseW * 0.50f, shoulderY)
+                lineTo(cx - tipW / 2f, cy - length)
+                lineTo(cx, cy - length * 1.02f)
+                close()
+            }
+            leftFacet.transform(m)
+            val rightFacet = Path().apply {
+                moveTo(cx, cy + tail * 0.9f)
+                lineTo(cx, cy - length * 1.02f)
+                lineTo(cx + tipW / 2f, cy - length)
+                lineTo(cx + baseW * 0.50f, shoulderY)
+                close()
+            }
+            rightFacet.transform(m)
+            val lum = Color.luminance(color)
+            c.drawPath(leftFacet, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                this.color = if (lum > 0.5f) lighten(color, 0.25f) else Color.argb(46, 255, 255, 255)
+            })
+            c.drawPath(rightFacet, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                this.color = if (lum > 0.5f) shade(color, 0.86f) else Color.argb(45, 0, 0, 0)
+            })
+            // Crisp center spine catchlight
             val ridge = Path().apply {
-                moveTo(cx, cy - length * 0.05f)
-                lineTo(cx, cy - length * 0.97f)
+                moveTo(cx, cy + tail * 0.4f)
+                lineTo(cx, cy - length * 0.99f)
             }
             ridge.transform(m)
-            c.drawPath(ridge, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            c.drawPath(ridge, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 style = Paint.Style.STROKE
-                strokeWidth = max(baseW * 0.12f, 1f)
-                this.color = Color.argb(45, 255, 255, 255)
+                strokeWidth = max(size / 500f, 0.8f)
+                this.color = Color.argb(75, 255, 255, 255)
             })
         }
     }
 
-    /** Thin seconds hand with a counterweight disc on its tail. */
+    /** Needle seconds hand with a ringed counterweight tail and subtle floating shadow. */
     private fun drawSecond(c: Canvas, cx: Float, cy: Float, angleDeg: Double, length: Float, size: Int, color: Int) {
         val rad = Math.toRadians(angleDeg)
         val dx = sin(rad).toFloat()
         val dy = -cos(rad).toFloat()
-        val tail = length * 0.22f
+        val tail = length * 0.24f
         val line = Path().apply {
             moveTo(cx - dx * tail, cy - dy * tail)
             lineTo(cx + dx * length, cy + dy * length)
         }
-        val sw = max(size / 260f, 1.2f)
-        val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val sw = max(size / 250f, 1.2f)
+        val shadow = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = sw
-            this.color = Color.argb(70, 0, 0, 0)
-            maskFilter = BlurMaskFilter(max(size / 300f, 1f), BlurMaskFilter.Blur.NORMAL)
+            this.color = Color.argb(85, 0, 0, 0)
+            maskFilter = BlurMaskFilter(max(size / 240f, 1f), BlurMaskFilter.Blur.NORMAL)
         }
         c.save()
-        c.translate(size / 200f, size / 170f)
+        c.translate(size / 180f, size / 150f)
         c.drawPath(line, shadow)
+        c.drawCircle(cx - dx * tail * 0.78f, cy - dy * tail * 0.78f, size / 145f,
+            Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                this.color = Color.argb(85, 0, 0, 0)
+                maskFilter = BlurMaskFilter(max(size / 240f, 1f), BlurMaskFilter.Blur.NORMAL)
+            })
         c.restore()
-        c.drawPath(line, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+
+        c.drawPath(line, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = sw
             strokeCap = Paint.Cap.ROUND
             this.color = color
         })
-        c.drawCircle(cx - dx * tail * 0.8f, cy - dy * tail * 0.8f, size / 170f,
-            Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color })
+        val cwX = cx - dx * tail * 0.78f
+        val cwY = cy - dy * tail * 0.78f
+        c.drawCircle(cwX, cwY, size / 145f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { this.color = color })
+        c.drawCircle(cwX, cwY, size / 320f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { this.color = shade(color, 0.72f) })
     }
 
-    /** Centre cap with a little shadow and highlight. */
+    /** Multi-stage machined centre pinion cap with metallic bezel and specular highlight. */
     private fun drawCenterCap(c: Canvas, cx: Float, cy: Float, size: Int, color: Int) {
-        c.drawCircle(cx + size / 300f, cy + size / 260f, size / 80f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.argb(90, 0, 0, 0)
-            maskFilter = BlurMaskFilter(max(size / 250f, 1f), BlurMaskFilter.Blur.NORMAL)
+        val r = max(size / 68f, 3f)
+        c.drawCircle(cx + size / 260f, cy + size / 220f, r * 1.05f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            this.color = Color.argb(110, 0, 0, 0)
+            maskFilter = BlurMaskFilter(max(size / 220f, 1f), BlurMaskFilter.Blur.NORMAL)
         })
-        c.drawCircle(cx, cy, size / 80f, Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color })
-        c.drawCircle(cx - size / 400f, cy - size / 400f, size / 200f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.color = Color.argb(110, 255, 255, 255)
+        // Outer metallic collar
+        c.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = RadialGradient(
+                cx - r * 0.35f, cy - r * 0.35f, r * 1.4f,
+                intArrayOf(lighten(color, 0.45f), color, shade(color, 0.55f)),
+                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+            )
+        })
+        // Inner jewel/pinion dot
+        c.drawCircle(cx, cy, r * 0.42f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            this.color = shade(color, 0.48f)
+        })
+        c.drawCircle(cx - r * 0.24f, cy - r * 0.24f, r * 0.22f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            this.color = Color.argb(150, 255, 255, 255)
         })
     }
 
@@ -248,24 +204,25 @@ object DialRealism {
         c: Canvas, cx: Float, cy: Float, r: Float, size: Int, time: Calendar,
         handColor: Int, secondColor: Int, showSecond: Boolean,
         hours24: Boolean = false, thin: Boolean = false,
-        lume: Boolean = false, glow: Boolean = false
+        lume: Boolean = false, glow: Boolean = false, sweep: Boolean = false
     ) {
         val hour = time.get(Calendar.HOUR_OF_DAY)
         val min = time.get(Calendar.MINUTE)
         val sec = time.get(Calendar.SECOND)
+        val secF = if (sweep) sec + time.get(Calendar.MILLISECOND) / 1000f else sec.toFloat()
         val hourAngle = if (hours24) (hour + min / 60.0) / 24.0 * 360.0
         else ((hour % 12) + min / 60.0) / 12.0 * 360.0
-        val minAngle = (min + sec / 60.0) / 60.0 * 360.0
-        val k = if (thin) 0.75f else 1f
-        drawTapered(c, cx, cy, hourAngle, r * 0.52f, size / 52f * k, r * 0.14f, handColor, size, lume, glow)
-        drawTapered(c, cx, cy, minAngle, r * 0.76f, size / 72f * k, r * 0.16f, handColor, size, lume, glow)
-        if (showSecond) drawSecond(c, cx, cy, sec / 60.0 * 360.0, r * 0.82f, size, secondColor)
+        val minAngle = (min + secF / 60.0) / 60.0 * 360.0
+        val k = if (thin) 0.78f else 1f
+        drawTapered(c, cx, cy, hourAngle, r * 0.53f, size / 48f * k, r * 0.14f, handColor, size, lume, glow)
+        drawTapered(c, cx, cy, minAngle, r * 0.78f, size / 66f * k, r * 0.16f, handColor, size, lume, glow)
+        if (showSecond) drawSecond(c, cx, cy, secF / 60.0 * 360.0, r * 0.84f, size, secondColor)
         drawCenterCap(c, cx, cy, size, secondColor)
     }
 
     // ---------------------------------------------------------------- dial grain
 
-    /** Tiny light/dark speckle tile, built once. Gives the dial a printed / sand-grain surface. */
+    /** Subtle sand-blasted / micro-enamel grain tile, built once. */
     private val grainTile: Bitmap by lazy {
         val n = 128
         val b = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888)
@@ -273,8 +230,8 @@ object DialRealism {
         for (y in 0 until n) for (x in 0 until n) {
             val v = rnd.nextInt(100)
             b.setPixel(x, y, when {
-                v < 9 -> Color.argb(22, 255, 255, 255)
-                v < 18 -> Color.argb(16, 0, 0, 0)
+                v < 8 -> Color.argb(16, 255, 255, 255)
+                v < 16 -> Color.argb(12, 0, 0, 0)
                 else -> Color.TRANSPARENT
             })
         }
@@ -284,7 +241,12 @@ object DialRealism {
     fun drawGrain(c: Canvas, facePath: Path, size: Int) {
         c.save()
         c.clipPath(facePath)
-        val p = Paint().apply { shader = BitmapShader(grainTile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT) }
+        val k = max(1f, size / 600f)
+        val p = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+            shader = BitmapShader(grainTile, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT).apply {
+                setLocalMatrix(Matrix().apply { setScale(k, k) })
+            }
+        }
         c.drawRect(0f, 0f, size.toFloat(), size.toFloat(), p)
         c.restore()
     }
@@ -292,14 +254,16 @@ object DialRealism {
     // ---------------------------------------------------------------- strap
 
     fun strapColor(dial: Dial): Int = when {
-        dial.kind == DialKind.KLOKERS -> 0xFF6E6E6E.toInt()            // grey fabric NATO (Klokers original)
-        dial.kind == DialKind.BIG_HOUR -> 0xFFEDEDED.toInt()           // white rubber
-        dial.kind == DialKind.DIGITAL -> 0xFF5A3A1E.toInt()            // dark brown leather
-        Color.luminance(dial.face) < 0.2f -> 0xFF222225.toInt()        // black leather
-        else -> 0xFF9C6232.toInt()                                     // tan leather
+        dial.kind == DialKind.KLOKERS -> 0xFF62656B.toInt()            // slate fabric NATO (Klokers original)
+        dial.kind == DialKind.BIG_HOUR -> 0xFFEAECEF.toInt()           // matte FKM rubber
+        dial.kind == DialKind.DIGITAL -> 0xFF53341A.toInt()            // espresso leather
+        dial.kind == DialKind.CHRONO -> 0xFF5A371C.toInt()             // saddle brown leather
+        dial.kind == DialKind.PLANET -> 0xFF1A2238.toInt()             // midnight alligator-tone leather
+        Color.luminance(dial.face) < 0.2f -> 0xFF1E2026.toInt()        // obsidian leather
+        else -> 0xFF8F572B.toInt()                                     // cognac leather
     }
 
-    /** Leather strap with stitching, fading out at the top and bottom edge. Draw FIRST, unscaled. */
+    /** Tactile strap (leather with saddle stitching, or woven NATO for Klokers), fading at edges. */
     fun drawStrap(c: Canvas, size: Int, base: Int, aspect: Float = 1f) {
         val cx = size / 2f
         val w = size * 0.34f * BODY_SCALE * aspect * 0.97f
@@ -307,26 +271,72 @@ object DialRealism {
         val right = cx + w / 2f
         val s = size.toFloat()
 
-        c.drawRect(left, 0f, right, s, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        // Cylindrical strap curvature shading + subtle bevel edges
+        c.drawRect(left, 0f, right, s, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             shader = LinearGradient(
                 left, 0f, right, 0f,
-                intArrayOf(shade(base, 0.72f), shade(base, 1.08f), shade(base, 0.72f)),
-                floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
+                intArrayOf(
+                    shade(base, 0.58f),
+                    shade(base, 0.85f),
+                    lighten(base, 0.12f),
+                    shade(base, 0.85f),
+                    shade(base, 0.58f)
+                ),
+                floatArrayOf(0f, 0.16f, 0.5f, 0.84f, 1f), Shader.TileMode.CLAMP
             )
         })
 
-        val stitch = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = size / 320f
-            color = shade(base, 1.55f)
-            pathEffect = DashPathEffect(floatArrayOf(size / 55f, size / 80f), 0f)
+        // Subtle horizontal grain / weave bands for tactile materiality
+        val weavePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(16, 0, 0, 0)
+            strokeWidth = max(size / 360f, 1f)
         }
-        val inset = w * 0.10f
+        val step = max(size / 95f, 3f)
+        var yy = 0f
+        while (yy < s) {
+            c.drawLine(left + w * 0.04f, yy, right - w * 0.04f, yy, weavePaint)
+            yy += step
+        }
+
+        // Crisp recessed edge groove + saddle stitch
+        val groove = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = max(size / 420f, 0.8f)
+            color = shade(base, 0.45f)
+        }
+        val inset = w * 0.11f
+        c.drawLine(left + inset, 0f, left + inset, s, groove)
+        c.drawLine(right - inset, 0f, right - inset, s, groove)
+
+        val stitch = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = max(size / 300f, 1.1f)
+            strokeCap = Paint.Cap.ROUND
+            color = lighten(base, 0.45f)
+            pathEffect = DashPathEffect(floatArrayOf(size / 54f, size / 75f), 0f)
+        }
         c.drawLine(left + inset, 0f, left + inset, s, stitch)
         c.drawLine(right - inset, 0f, right - inset, s, stitch)
 
-        // Fade the strap out at the widget's top and bottom edge
-        val fadeLen = s * 0.16f
+        // Contact shadow from the watch case onto the strap (top and bottom springbar zone)
+        val caseEdgeTop = s * (0.5f - 0.44f * BODY_SCALE)
+        val caseEdgeBot = s * (0.5f + 0.44f * BODY_SCALE)
+        val bandShadow = s * 0.055f
+        c.drawRect(left, caseEdgeTop - bandShadow, right, caseEdgeTop + bandShadow * 0.4f, Paint().apply {
+            shader = LinearGradient(
+                0f, caseEdgeTop - bandShadow, 0f, caseEdgeTop + bandShadow * 0.4f,
+                Color.TRANSPARENT, Color.argb(120, 0, 0, 0), Shader.TileMode.CLAMP
+            )
+        })
+        c.drawRect(left, caseEdgeBot - bandShadow * 0.4f, right, caseEdgeBot + bandShadow, Paint().apply {
+            shader = LinearGradient(
+                0f, caseEdgeBot - bandShadow * 0.4f, 0f, caseEdgeBot + bandShadow,
+                Color.argb(120, 0, 0, 0), Color.TRANSPARENT, Shader.TileMode.CLAMP
+            )
+        })
+
+        // Fade the strap out smoothly at the widget's top and bottom edges
+        val fadeLen = s * 0.17f
         c.drawRect(left, 0f, right, fadeLen, Paint().apply {
             xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
             shader = LinearGradient(0f, 0f, 0f, fadeLen, Color.BLACK, Color.TRANSPARENT, Shader.TileMode.CLAMP)

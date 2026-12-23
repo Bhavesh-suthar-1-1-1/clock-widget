@@ -68,8 +68,11 @@ object HybridDials {
      * the panel is translucent over the wallpaper, so the digital time
      * must be readable on the panel the eye actually sees. A gradient
      * background reads as the mean of its two stops. */
-    fun resolved(s: HybridStyle, opts: DialSettings): HybridStyle {
-        val bg = opts.faceColor ?: s.bg
+    fun resolved(s: HybridStyle, opts: DialSettings, time: Calendar? = null): HybridStyle {
+        val rawBg = opts.faceColor ?: s.bg
+        val bg = if (time != null && opts.dayNightAuto && DialRenderer.dayNightNight(time, opts) == true) {
+            if (DialRenderer.luminance(rawBg) > 0.5f) 0xFF1C1C1E.toInt() else rawBg
+        } else rawBg
         val l1 = DialRenderer.luminance(bg)
         val l2 = s.bg2?.let { DialRenderer.luminance(it) } ?: l1
         val faceLum = (l1 + l2) / 2f
@@ -100,7 +103,7 @@ object HybridDials {
     // ---- entry points ----------------------------------------------------
     /** Draw inside the square watch face (gallery previews + square widget). */
     fun draw(c: Canvas, dial: Dial, size: Int, faceR: Float, time: Calendar, opts: DialSettings) {
-        val s = byId(dial.style)?.let { resolved(it, opts) } ?: return
+        val s = byId(dial.style)?.let { resolved(it, opts, time) } ?: return
         val cx = size / 2f
         val cy = size / 2f
         val rect = RectF(cx - faceR, cy - faceR, cx + faceR, cy + faceR)
@@ -120,7 +123,7 @@ object HybridDials {
         c.clipPath(android.graphics.Path().apply {
             addRoundRect(rect, cornerFor(style, rect), cornerFor(style, rect), android.graphics.Path.Direction.CW)
         })
-        drawInto(c, rect, resolved(style, opts), time, opts, min(w, h), cornerFor(style, rect))
+        drawInto(c, rect, resolved(style, opts, time), time, opts, min(w, h), cornerFor(style, rect))
         c.restore()
     }
 
@@ -175,9 +178,10 @@ object HybridDials {
                 val dzCx = (dzLeft + dzRight) / 2f
                 val cy = rect.centerY()
                 // Biggest disc that fits the analog zone (the pulse ring adds 4% around it).
-                val ar = min((azRight - azLeft) / 2f, rect.height() * 0.42f) * 0.96f * s.analogScale
+                val maxAr = min((azRight - azLeft) / 2f, rect.height() * 0.42f) * 0.95f
+                val ar = min(maxAr * s.analogScale, maxAr)
                 drawMiniAnalog(c, azCx, cy, ar, size, time, opts, s, pulseAlpha)
-                val dp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                val dp = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                     color = s.fg
                     textSize = rect.height() * 0.22f * s.digitalScale
                     typeface = digitalTypeface(opts)
@@ -190,7 +194,7 @@ object HybridDials {
                 }
                 val dy = cy - rect.height() * 0.02f
                 c.drawText(digital, dzCx, dy - (dp.fontMetrics.ascent + dp.fontMetrics.descent) / 2f, dp)
-                if (opts.dateWindow) drawDateChip(c, dzCx, dy + rect.height() * 0.20f, rect.height() * 0.12f, dayNum, dayName, s, pulseAlpha, (dzRight - dzLeft) * 0.96f)
+                if (opts.dateWindow) drawDateChip(c, dzCx, dy + rect.height() * 0.20f, rect.height() * 0.12f, dayNum, dayName, s, pulseAlpha, (dzRight - dzLeft) * 0.96f, opts.fontFamily ?: "sans-serif")
             }
             Layout.WIDE -> {
                 // Two zones that never touch: big digital left, mini analog right,
@@ -202,7 +206,7 @@ object HybridDials {
                 val azRight = rect.right - gap
                 val dzCx = (dzLeft + dzRight) / 2f
                 val azCx = (azLeft + azRight) / 2f
-                val dp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                val dp = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                     color = s.fg
                     textSize = rect.height() * 0.40f * s.digitalScale
                     typeface = digitalTypeface(opts)
@@ -220,14 +224,15 @@ object HybridDials {
                 val chipCy = rect.bottom - chipH / 2f - rect.height() * 0.03f
                 val analogTop = rect.top + rect.height() * 0.04f
                 val analogBottom = chipCy - chipH / 2f - rect.height() * 0.04f
-                val ar = min((azRight - azLeft) / 2f, (analogBottom - analogTop) / 2f) * 0.96f * s.analogScale
+                val maxAr = min((azRight - azLeft) / 2f, (analogBottom - analogTop) / 2f) * 0.95f
+                val ar = min(maxAr * s.analogScale, maxAr)
                 val ay = (analogTop + analogBottom) / 2f
                 drawMiniAnalog(c, azCx, ay, ar, size, time, opts, s, pulseAlpha)
-                if (opts.dateWindow) drawDateChip(c, azCx, chipCy, chipH, dayNum, dayName, s, pulseAlpha, (azRight - azLeft) * 0.98f)
+                if (opts.dateWindow) drawDateChip(c, azCx, chipCy, chipH, dayNum, dayName, s, pulseAlpha, (azRight - azLeft) * 0.98f, opts.fontFamily ?: "sans-serif")
             }
             Layout.TALL -> {
                 // Digital on top, mini analog in the middle, date chip at the bottom.
-                val dp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                val dp = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                     color = s.fg
                     textSize = rect.width() * 0.34f * s.digitalScale
                     typeface = digitalTypeface(opts)
@@ -240,23 +245,26 @@ object HybridDials {
                 }
                 val dy = rect.top + rect.height() * 0.20f
                 c.drawText(digital, rect.centerX(), dy - (dp.fontMetrics.ascent + dp.fontMetrics.descent) / 2f, dp)
-                val ar = min(rect.width(), rect.height()) * 0.17f * s.analogScale
+                val maxAr = min(rect.width() * 0.36f, rect.height() * 0.22f)
+                val ar = min(min(rect.width(), rect.height()) * 0.17f * s.analogScale, maxAr)
                 drawMiniAnalog(c, rect.centerX(), rect.centerY() + rect.height() * 0.08f, ar, size, time, opts, s, pulseAlpha)
-                if (opts.dateWindow) drawDateChip(c, rect.centerX(), rect.bottom - rect.height() * 0.10f, rect.height() * 0.075f, dayNum, dayName, s, pulseAlpha)
+                if (opts.dateWindow) drawDateChip(c, rect.centerX(), rect.bottom - rect.height() * 0.10f, rect.height() * 0.075f, dayNum, dayName, s, pulseAlpha, maxW = rect.width() * 0.90f, family = opts.fontFamily ?: "sans-serif")
             }
         }
     }
 
     /** Red date chip with the day number in accent and the weekday beside it. */
-    private fun drawDateChip(c: Canvas, cx: Float, cy: Float, h: Float, dayNum: String, dayName: String, s: HybridStyle, pulseAlpha: Int, maxW: Float = Float.MAX_VALUE) {
+    private fun drawDateChip(c: Canvas, cx: Float, cy: Float, h: Float, dayNum: String, dayName: String, s: HybridStyle, pulseAlpha: Int, maxW: Float = Float.MAX_VALUE, family: String = "sans-serif") {
         val chipAlpha = if (s.pulse == Pulse.CHIP) pulseAlpha else 255
         val text = "$dayNum  $dayName"
         // Chip text must contrast with the chip colour (the accent): dark text on light chips.
         val textColor = if (Color.luminance(s.accent) > 0.5f) BLACK else WHITE
-        val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val tp = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = textColor
             textSize = h * 0.58f
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
+            // v3.9.2: chip follows the Studio font like the digital time does.
+            // v3.9.4: bundled keys resolve from the asset cache.
+            typeface = DialRenderer.boldTypeface(family)
             textAlign = Paint.Align.CENTER
         }
         var ts = h * 0.58f
@@ -266,58 +274,71 @@ object HybridDials {
         }
         val w = tp.measureText(text) + h * 0.9f
         val rect = RectF(cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f)
-        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val bg = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = Color.argb(chipAlpha, Color.red(s.accent), Color.green(s.accent), Color.blue(s.accent))
         }
         c.drawRoundRect(rect, h * 0.5f, h * 0.5f, bg)
         c.drawText(text, cx, cy - (tp.fontMetrics.ascent + tp.fontMetrics.descent) / 2f, tp)
     }
 
-    /** Small analog face with hour/minute/second hands. */
+    /** Small analog face with recessed dial dish, luminous chapter ticks, and faceted hands. */
     private fun drawMiniAnalog(c: Canvas, cx: Float, cy: Float, r: Float, size: Int, time: Calendar, opts: DialSettings, s: HybridStyle, pulseAlpha: Int) {
-        // Face: an opaque disc that contrasts with the hands. The disc
-        // follows the HANDS colour (which the contrast check may have
-        // flipped), not the designed background — otherwise a flipped
-        // hands colour could land invisible on its own disc.
-        val face = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (DialRenderer.luminance(s.fg) > 0.35f) Color.argb(255, 22, 22, 26) else Color.argb(255, 235, 235, 235)
-        }
-        c.drawCircle(cx, cy, r, face)
-        // Pulsing accent ring (only on styles whose pulse target is the ring).
+        val lightText = DialRenderer.luminance(s.fg) > 0.35f
+        val discBase = if (lightText) Color.argb(255, 22, 24, 30) else Color.argb(255, 240, 240, 242)
+        val discEdge = if (lightText) Color.argb(255, 11, 12, 16) else Color.argb(255, 212, 214, 218)
+        c.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = android.graphics.RadialGradient(
+                cx - r * 0.25f, cy - r * 0.25f, r * 1.25f,
+                intArrayOf(discBase, discEdge),
+                floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+            )
+        })
+        // Fine metallic bezel collar around the subdial
+        c.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = if (lightText) Color.argb(70, 255, 255, 255) else Color.argb(65, 0, 0, 0)
+            style = Paint.Style.STROKE
+            strokeWidth = max(r * 0.032f, 1.2f)
+        })
         if (s.pulse == Pulse.RING) {
-            val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            val ring = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 color = Color.argb(pulseAlpha, Color.red(s.accent), Color.green(s.accent), Color.blue(s.accent))
                 style = Paint.Style.STROKE
                 strokeWidth = r * 0.07f
             }
-            c.drawCircle(cx, cy, r * 1.04f, ring)
+            c.drawCircle(cx, cy, r * 1.05f, ring)
         }
-        // 12 tick marks.
-        val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        // 12 precision ticks (major quarters thicker)
+        val minorTick = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(175, Color.red(s.fg), Color.green(s.fg), Color.blue(s.fg))
+            strokeWidth = max(r * 0.032f, 1.2f)
+            strokeCap = Paint.Cap.ROUND
+        }
+        val majorTick = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = s.fg
-            strokeWidth = max(r * 0.04f, 1.5f)
+            strokeWidth = max(r * 0.052f, 1.8f)
             strokeCap = Paint.Cap.ROUND
         }
         for (m in 0 until 12) {
             val a = Math.toRadians(m * 30.0 - 90.0)
             val long = m % 3 == 0
-            val r1 = r * if (long) 0.78f else 0.85f
+            val r1 = r * if (long) 0.74f else 0.83f
             c.drawLine(
                 (cx + r1 * cos(a)).toFloat(), (cy + r1 * sin(a)).toFloat(),
-                (cx + r * 0.94f * cos(a)).toFloat(), (cy + r * 0.94f * sin(a)).toFloat(), tick
+                (cx + r * 0.92f * cos(a)).toFloat(), (cy + r * 0.92f * sin(a)).toFloat(),
+                if (long) majorTick else minorTick
             )
         }
-        // Hands (hour + minute + live second hand + centre cap).
+        val secondCol = DialRenderer.readableTextOn(s.accent, DialRenderer.luminance(discBase), DialRenderer.faceAlpha(opts), opts.backgroundLum)
         DialRealism.drawHands(
             c, cx, cy, r, size, time,
             handColor = s.fg,
-            secondColor = s.accent,
+            secondColor = secondCol,
             showSecond = opts.secondHand,
-            hours24 = false, thin = true, lume = false, glow = false
+            hours24 = false, thin = true, lume = false, glow = false,
+            sweep = opts.sweepSecond
         )
-        // Pulsing centre dot (only on styles whose pulse target is the dot).
         if (s.pulse == Pulse.DOT) {
-            c.drawCircle(cx, cy, r * 0.10f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            c.drawCircle(cx, cy, r * 0.10f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 color = Color.argb(pulseAlpha, Color.red(s.accent), Color.green(s.accent), Color.blue(s.accent))
             })
         }

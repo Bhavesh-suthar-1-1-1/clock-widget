@@ -540,7 +540,8 @@ public:
 
         void* sourcePixels = nullptr;
         if (AndroidBitmap_lockPixels(env, bitmap, &sourcePixels) !=
-            ANDROID_BITMAP_RESULT_SUCCESS) {
+                ANDROID_BITMAP_RESULT_SUCCESS ||
+            sourcePixels == nullptr) {
             vkDestroyBuffer(device_, stagingBuffer, nullptr);
             vkFreeMemory(device_, stagingMemory, nullptr);
             return false;
@@ -729,9 +730,11 @@ public:
             renderFinishedSemaphores_[imageIndex];
         if (renderFinished == VK_NULL_HANDLE) return -1;
 
-        if (vkResetFences(device_, 1, &renderFence_) != VK_SUCCESS ||
-            vkResetCommandBuffer(commandBuffer_, 0) != VK_SUCCESS ||
+        if (vkResetCommandBuffer(commandBuffer_, 0) != VK_SUCCESS ||
             !recordRenderCommands(imageIndex)) {
+            return -1;
+        }
+        if (vkResetFences(device_, 1, &renderFence_) != VK_SUCCESS) {
             return -1;
         }
 
@@ -859,6 +862,13 @@ private:
         window_ = ANativeWindow_fromSurface(env, javaSurface);
         if (window_ == nullptr) {
             logError("ANativeWindow_fromSurface returned null during resize");
+            return false;
+        }
+        if (ANativeWindow_getWidth(window_) <= 0 ||
+            ANativeWindow_getHeight(window_) <= 0) {
+            logError("Abandoned ANativeWindow during resize");
+            ANativeWindow_release(window_);
+            window_ = nullptr;
             return false;
         }
         requestedWidth_ = requestedWidth;

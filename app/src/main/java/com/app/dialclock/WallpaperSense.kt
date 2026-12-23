@@ -1,50 +1,32 @@
 package com.app.dialclock
 
+import android.app.WallpaperColors
 import android.app.WallpaperManager
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Auto wallpaper detection (v3.0) — replaces the Studio's manual
- * wallpaper swatch picker, which Bhavesh asked to remove.
+ * wallpaper swatch picker.
  *
- * The app reads the user's REAL home-screen wallpaper with
- * WallpaperManager.getDrawable() — no permission is needed for the
- * system wallpaper — downscales it, and measures its average relative
- * luminance (the same sRGB -> linear math DialRenderer.luminance uses).
- * The result is cached in the SAME prefs key the renderer already reads
- * (KEY_BG_LUM), so the existing auto-contrast path (readableTextOn)
- * just works off the detected value: dark wallpaper -> light text,
- * light wallpaper -> dark text, with nothing for the user to pick.
- *
- * Sampling runs off the main thread (bitmap decode + downscale) and
- * only on real triggers — Studio open, widget placed/updated, and the
- * system WALLPAPER_CHANGED broadcast. The widget never re-samples on
- * its per-second / per-minute ticks: it just reads the cached value.
- *
- * If the wallpaper can't be read (live wallpaper returns a
- * non-bitmap drawable, or getDrawable() is null), the last stored
- * value is kept; with no stored value the dark default (0.12, the
- * v2.9 Leaves value) is used.
+ * On Android 8.1+ (API 27+), WallpaperManager.getWallpaperColors()
+ * gives the system wallpaper's primary/secondary colors without requiring
+ * READ_MEDIA_IMAGES / READ_EXTERNAL_STORAGE. On API 26 (or when colors
+ * are unavailable), falls back to WallpaperManager.drawable when readable.
  */
 object WallpaperSense {
 
     private const val TAG = "WallpaperSense"
-    private const val DEFAULT_LUM = 0.12f // dark, his flower photo (v2.9 Leaves)
+    private const val DEFAULT_LUM = 0.12f // dark, v2.9 Leaves default
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val inFlight = AtomicBoolean(false)
 
-    /** One reading: the luminance the renderer should use, and whether the
-     *  wallpaper could actually be read. preview is ALWAYS null since
-     *  v3.1: the v3.0 preview bitmap (a hardware bitmap from
-     *  WallpaperManager on his vivo, drawn via asImageBitmap and
-     *  recycled from a DisposableEffect) crashed Studio on open.
-     *  The preview now uses a plain colour at the detected luminance. */
     data class Reading(
         val lum: Float,
         val readable: Boolean,
@@ -65,17 +47,31 @@ object WallpaperSense {
     /** Synchronous sampling — call OFF the main thread. Never throws. */
     fun sample(ctx: Context): Reading {
         return try {
-            val drawable = WallpaperManager.getInstance(ctx).drawable
+            val wm = WallpaperManager.getInstance(ctx)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                val colors: WallpaperColors? = wm.getWallpaperColors(WallpaperManager.FLAG_SYSTEM)
+                if (colors != null) {
+                    val primary = colors.primaryColor.toArgb()
+                    val secondary = colors.secondaryColor?.toArgb()
+                    val avgLum = if (secondary != null) {
+                        ((DialRenderer.luminance(primary) + DialRenderer.luminance(secondary)) * 0.5f)
+                    } else {
+                        DialRenderer.luminance(primary)
+                    }
+                    return Reading(avgLum.coerceIn(0f, 1f), readable = true, preview = null)
+                }
+            }
+            val drawable = wm.drawable
             val bmp = (drawable as? BitmapDrawable)?.bitmap
             if (bmp == null || bmp.isRecycled || bmp.width < 4 || bmp.height < 4) {
-                // Live wallpaper (or no wallpaper): keep the last reading.
                 Reading(cachedLum(ctx), readable = false, preview = null)
             } else {
-                // Small copy for the average: 64x36 is plenty for luminance.
-                // Hardware bitmaps (common on newer phones) cannot be read
-                // with getPixels — copy to a software bitmap first.
-                val soft = if (bmp.config == Bitmap.Config.HARDWARE)
-                    bmp.copy(Bitmap.Config.ARGB_8888, false) else bmp
+                val soft = if (bmp.config == Bitmap.Config.HARDWARE) {
+                    bmp.copy(Bitmap.Config.ARGB_8888, false)
+                        ?: return Reading(cachedLum(ctx), readable = false, preview = null)
+                } else {
+                    bmp
+                }
                 val small = Bitmap.createScaledBitmap(soft, 64, 36, true)
                 if (soft !== bmp) soft.recycle()
                 var total = 0.0
@@ -83,15 +79,12 @@ object WallpaperSense {
                 small.getPixels(pixels, 0, 64, 0, 0, 64, 36)
                 for (px in pixels) total += DialRenderer.luminance(px)
                 val lum = (total / pixels.size).toFloat().coerceIn(0f, 1f)
-                small.recycle()
-                // v3.1: NO preview bitmap here. v3.0 made a 360px copy of
-                // the wallpaper for the Studio preview background — on his
-                // vivo WallpaperManager returns a hardware bitmap, and
-                // drawing it via asImageBitmap() then recycling it from a
-                // DisposableEffect crashed Studio on open. The preview now
-                // uses a plain colour at this luminance instead.
+                if (small !== soft && small !== bmp) small.recycle()
                 Reading(lum, readable = true, preview = null)
             }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "No permission to read wallpaper drawable", e)
+            Reading(cachedLum(ctx), readable = false, preview = null)
         } catch (e: Exception) {
             Log.w(TAG, "Could not read wallpaper", e)
             Reading(cachedLum(ctx), readable = false, preview = null)
@@ -103,37 +96,38 @@ object WallpaperSense {
      *  re-rendered with it — otherwise nothing happens. */
     fun sampleAsync(ctx: Context, onDone: ((Reading) -> Unit)? = null) {
         val appCtx = ctx.applicationContext
-        Thread {
-            val reading = sample(appCtx)
-            val stored = cachedLum(appCtx)
-            val changed = kotlin.math.abs(reading.lum - stored) > 0.01f
-            if (reading.readable || changed) {
-                DialPrefs.prefs(appCtx).edit()
-                    .putFloat(DialPrefs.KEY_BG_LUM, reading.lum)
-                    .apply()
-            }
-            mainHandler.post {
-                if (changed) DialWidgetProvider.refreshAll(appCtx)
-                // v3.1: a bad callback must never crash the app.
-                try {
-                    onDone?.invoke(reading)
-                } catch (e: Exception) {
-                    Log.w(TAG, "WallpaperSense callback failed", e)
+        if (!inFlight.compareAndSet(false, true)) {
+            if (onDone != null) {
+                mainHandler.post {
+                    try {
+                        onDone(Reading(cachedLum(appCtx), readable = true, preview = null))
+                    } catch (_: Exception) {
+                    }
                 }
             }
-        }.start()
-    }
-
-    /** Re-sample when the system wallpaper changes, then re-render.
-     *  The action is deprecated (API 33) but still works; on newer
-     *  Android the manifest receiver is unreliable, so opening the app
-     *  (MainActivity.onResume) is the guaranteed re-check. */
-    @Suppress("DEPRECATION")
-    class WallpaperChangedReceiver : BroadcastReceiver() {
-        override fun onReceive(ctx: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_WALLPAPER_CHANGED) {
-                sampleAsync(ctx)
-            }
+            return
         }
+        Thread({
+            try {
+                val reading = sample(appCtx)
+                val stored = cachedLum(appCtx)
+                val changed = kotlin.math.abs(reading.lum - stored) > 0.01f
+                if (reading.readable || changed) {
+                    DialPrefs.prefs(appCtx).edit()
+                        .putFloat(DialPrefs.KEY_BG_LUM, reading.lum)
+                        .apply()
+                }
+                mainHandler.post {
+                    if (changed) DialWidgetProvider.refreshAllAsync(appCtx)
+                    try {
+                        onDone?.invoke(reading)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "WallpaperSense callback failed", e)
+                    }
+                }
+            } finally {
+                inFlight.set(false)
+            }
+        }, "WallpaperSenseSample").start()
     }
 }

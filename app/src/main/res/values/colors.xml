@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Klokers app icon background (v3.13): dark navy from the icon picture's panel. -->
+    <color name="icon_background">#16222E</color>
+</resources>

@@ -29,7 +29,7 @@ object DigitalDials {
 
     enum class Effect {
         FILL, OUTLINE, GLOW, GRADIENT, PIXEL, DOTS, SEGMENT, STRIPES,
-        WAVY, GEOMETRIC, BLOCK, DUAL_TONE, RAINBOW, SHADOW
+        WAVY, GEOMETRIC, BLOCK, DUAL_TONE, RAINBOW, SHADOW, FLIP
     }
 
     enum class Texture { SOLID, GRADIENT_BG, GRAIN, FROSTED, NEON }
@@ -70,8 +70,12 @@ object DigitalDials {
     // v3.8: only one digital clock is kept — "Black" (dig12). The other
     // 18 styles were removed at Bhavesh's word ("remove all digital clocks
     // but keep 1 digital clock"). The Studio customises this one instead.
+    // v3.9.3: the Flip Clock (flip01) joins it — the old HTC Sense flip
+    // clock from his screenshot: two white tiles, bold black digits, a
+    // split line across each tile. Purely additive; dig12 is untouched.
     val STYLES: List<DigitalStyle> = listOf(
-        DigitalStyle("dig12", "Black", "sans-serif-black", effect = Effect.FILL, fg = WHITE, bg = BLACK, accent = WHITE, showDate = true)
+        DigitalStyle("dig12", "Black", "sans-serif-black", effect = Effect.FILL, fg = WHITE, bg = BLACK, accent = WHITE, showDate = true),
+        DigitalStyle("flip01", "Flip Clock", "sans-serif-black", effect = Effect.FLIP, fg = BLACK, bg = WHITE, accent = BLACK, showDate = true)
     )
 
     fun byId(id: String): DigitalStyle? = STYLES.firstOrNull { it.id == id }
@@ -88,15 +92,27 @@ object DigitalDials {
      * luminance) — not just on the designed face. A style's own colours
      * survive whenever they already contrast; a saved override that
      * would be invisible is flipped to white or near-black instead. */
-    fun resolved(s: DigitalStyle, opts: DialSettings): DigitalStyle {
-        val bg = opts.faceColor ?: s.bg
+    fun resolved(s: DigitalStyle, opts: DialSettings, time: Calendar): DigitalStyle {
+        // Auto day & night (v3.9.5): flip the style's own background
+        // between light and dark by phase. The text colours are
+        // re-checked for contrast against the flipped face below, so
+        // digits stay readable in both phases. An explicit Studio face
+        // colour still wins.
+        val base = if (opts.faceColor == null) {
+            when (DialRenderer.dayNightNight(time, opts)) {
+                true -> if (DialRenderer.luminance(s.bg) > 0.5f) s.copy(bg = 0xFF1C1C1E.toInt()) else s
+                false -> if (DialRenderer.luminance(s.bg) < 0.5f) s.copy(bg = 0xFFFFFFFF.toInt()) else s
+                null -> s
+            }
+        } else s
+        val bg = opts.faceColor ?: base.bg
         val alpha = DialRenderer.faceAlpha(opts)
         val faceLum = DialRenderer.luminance(bg)
-        return s.copy(
+        return base.copy(
             bg = bg,
-            fg = DialRenderer.readableTextOn(opts.handsColor ?: s.fg, faceLum, alpha, opts.backgroundLum),
-            accent = DialRenderer.readableTextOn(opts.accentColor ?: s.accent, faceLum, alpha, opts.backgroundLum),
-            family = opts.fontFamily ?: s.family
+            fg = DialRenderer.readableTextOn(opts.handsColor ?: base.fg, faceLum, alpha, opts.backgroundLum),
+            accent = DialRenderer.readableTextOn(opts.accentColor ?: base.accent, faceLum, alpha, opts.backgroundLum),
+            family = opts.fontFamily ?: base.family
         )
     }
 
@@ -146,55 +162,459 @@ object DigitalDials {
         '9' to booleanArrayOf(true, true, true, true, false, true, true)
     )
 
+    // ---- flip clock (v3.9.3) --------------------------------------------
+    /**
+     * One flip animation: the clock goes from [oldTime] to [newTime].
+     * [phase] is the EASED progress, 0..1 — the caller eases it (fast
+     * start, soft landing); drawFlip uses it raw. Only digits that
+     * differ between the two times animate; the rest stay put.
+     */
+    data class FlipAnim(val oldTime: Calendar, val newTime: Calendar, val phase: Float)
+
+    /** Ease-out cubic: fast start, soft landing — the flap's motion. */
+    fun easeOutCubic(t: Float): Float {
+        val u = (1f - t.coerceIn(0f, 1f))
+        return 1f - u * u * u
+    }
+
     // ---- entry points ----------------------------------------------------
     /** Draw inside the square watch face (gallery previews + square widget). */
-    fun draw(c: Canvas, dial: Dial, size: Int, faceR: Float, time: Calendar, opts: DialSettings) {
-        val s = byId(dial.style)?.let { resolved(it, opts) } ?: return
+    fun draw(c: Canvas, dial: Dial, size: Int, faceR: Float, time: Calendar, opts: DialSettings, flip: FlipAnim? = null) {
+        val s = byId(dial.style)?.let { resolved(it, opts, time) } ?: return
         val cx = size / 2f
         val cy = size / 2f
         val rect = RectF(cx - faceR, cy - faceR, cx + faceR, cy + faceR)
         c.save()
-        c.clipPath(android.graphics.Path().apply {
-            addRoundRect(rect, faceR * 0.30f, faceR * 0.30f, android.graphics.Path.Direction.CW)
-        })
-        drawInto(c, rect, s, time, opts, faceR * 0.30f)
+        c.clipPath(shapePath(rect, opts.digitalShape, faceR * 0.30f))
+        drawInto(c, rect, s, time, opts, faceR * 0.30f, flip)
         c.restore()
     }
 
     /** Draw across a full rectangle (responsive wide/tall widget). */
-    fun drawRect(c: Canvas, w: Int, h: Int, time: Calendar, opts: DialSettings, style: DigitalStyle) {
+    fun drawRect(c: Canvas, w: Int, h: Int, time: Calendar, opts: DialSettings, style: DigitalStyle, flip: FlipAnim? = null) {
         val pad = min(w, h) * 0.04f
         val rect = RectF(pad, pad, w - pad, h - pad)
         c.save()
-        c.clipPath(android.graphics.Path().apply {
-            addRoundRect(rect, min(w, h) * 0.12f, min(w, h) * 0.12f, android.graphics.Path.Direction.CW)
-        })
-        drawInto(c, rect, resolved(style, opts), time, opts, min(w, h) * 0.12f)
+        c.clipPath(shapePath(rect, opts.digitalShape, min(w, h) * 0.12f))
+        drawInto(c, rect, resolved(style, opts, time), time, opts, min(w, h) * 0.12f, flip)
         c.restore()
     }
 
+    // ---- v3.16: digital container shapes (WidgetVerse-style) ------------
+    /**
+     * The clip outline for a digital clock. SQUIRCLE is the shipped look
+     * (the old round-rect clip, same corner radius), so the default
+     * renders exactly as before. The wavy shapes are polar outlines —
+     * radius varies around the circle — which read as Cookie / Flower /
+     * Clover / Sunny / Pebble on a square face and as a wavy ellipse
+     * on a wide/tall one.
+     */
+    fun shapePath(rect: RectF, shape: DigitalShape, corner: Float): Path {
+        val p = Path()
+        when (shape) {
+            DigitalShape.SQUIRCLE -> p.addRoundRect(rect, corner, corner, Path.Direction.CW)
+            DigitalShape.ROUNDED -> p.addRoundRect(rect, corner * 0.45f, corner * 0.45f, Path.Direction.CW)
+            DigitalShape.CIRCLE -> p.addOval(rect, Path.Direction.CW)
+            DigitalShape.DIAMOND -> {
+                p.moveTo(rect.centerX(), rect.top)
+                p.lineTo(rect.right, rect.centerY())
+                p.lineTo(rect.centerX(), rect.bottom)
+                p.lineTo(rect.left, rect.centerY())
+                p.close()
+            }
+            DigitalShape.HEART -> heartPath(p, rect)
+            DigitalShape.COOKIE -> wavyPath(p, rect, bumps = 6, amp = 0.045f)
+            DigitalShape.FLOWER -> wavyPath(p, rect, bumps = 8, amp = 0.075f)
+            DigitalShape.CLOVER -> wavyPath(p, rect, bumps = 4, amp = 0.09f)
+            DigitalShape.SUNNY -> wavyPath(p, rect, bumps = 12, amp = 0.05f)
+            DigitalShape.PEBBLE -> wavyPath(p, rect, bumps = 3, amp = 0.07f)
+        }
+        return p
+    }
+
+    private fun wavyPath(p: Path, rect: RectF, bumps: Int, amp: Float) {
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        val rx = rect.width() / 2f
+        val ry = rect.height() / 2f
+        val steps = 72
+        for (i in 0..steps) {
+            val th = (i.toFloat() / steps) * 2f * Math.PI.toFloat()
+            val w = 1f + amp * kotlin.math.cos(bumps * th)
+            val x = cx + rx * w * kotlin.math.cos(th)
+            val y = cy + ry * w * kotlin.math.sin(th)
+            if (i == 0) p.moveTo(x, y) else p.lineTo(x, y)
+        }
+        p.close()
+    }
+
+    private fun heartPath(p: Path, rect: RectF) {
+        val x = rect.left
+        val y = rect.top
+        val w = rect.width()
+        val h = rect.height()
+        p.moveTo(x + w * 0.5f, y + h * 0.92f)
+        p.cubicTo(x + w * 0.08f, y + h * 0.55f, x + w * 0.02f, y + h * 0.28f, x + w * 0.18f, y + h * 0.10f)
+        p.cubicTo(x + w * 0.32f, y - h * 0.04f, x + w * 0.46f, y + h * 0.10f, x + w * 0.5f, y + h * 0.22f)
+        p.cubicTo(x + w * 0.54f, y + h * 0.10f, x + w * 0.68f, y - h * 0.04f, x + w * 0.82f, y + h * 0.10f)
+        p.cubicTo(x + w * 0.98f, y + h * 0.28f, x + w * 0.92f, y + h * 0.55f, x + w * 0.5f, y + h * 0.92f)
+        p.close()
+    }
+
+    // ---- weather + battery line (v3.9.5) -------------------------------
+    /** Which info parts a layout shows. The layout-specific ones
+     * (TIME_BATTERY, TIME_WEATHER, STACKED_ALL) still respect the
+     * user's weather/battery toggles — turning one off leaves that
+     * layout's line empty rather than forcing it on. */
+    private fun infoParts(opts: DialSettings): List<String> {
+        val parts = mutableListOf<String>()
+        when (opts.digitalLayout) {
+            DigitalLayout.TIME_BATTERY -> {
+                if (opts.showBattery) opts.batteryPct?.let { parts.add("$it%") }
+            }
+            DigitalLayout.TIME_WEATHER -> {
+                if (opts.showWeather) opts.weatherLine?.let { parts.add(it) }
+            }
+            DigitalLayout.STACKED_ALL -> {
+                if (opts.showBattery) opts.batteryPct?.let { parts.add("$it%") }
+            }
+            else -> {
+                if (opts.showWeather) opts.weatherLine?.let { parts.add(it) }
+                if (opts.showBattery) opts.batteryPct?.let { parts.add("$it%") }
+            }
+        }
+        return parts
+    }
+
+    /** v3.16: does this layout show a date line under the time?
+     * TIME_BATTERY and TIME_WEATHER show only their one line;
+     * DATE_RING carries the date on the ring instead. */
+    private fun layoutShowsDate(s: DigitalStyle, opts: DialSettings): Boolean =
+        s.showDate && opts.dateWindow && opts.digitalLayout != DigitalLayout.TIME_BATTERY
+            && opts.digitalLayout != DigitalLayout.TIME_WEATHER
+            && opts.digitalLayout != DigitalLayout.DATE_RING
+
+    /** One line under the date: "25° Clear • 78%". Only the parts that
+     * are on and have data are shown; with neither, nothing is drawn —
+     * the dial looks exactly as before. The caller passes the baseline,
+     * below the date so the two lines never overlap. */
+    private fun drawInfoLine(c: Canvas, rect: RectF, s: DigitalStyle, opts: DialSettings, y: Float, parts: List<String> = infoParts(opts)) {
+        if (parts.isEmpty()) return
+        val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(170, Color.red(s.fg), Color.green(s.fg), Color.blue(s.fg))
+            textSize = rect.height() * 0.052f
+            typeface = DialRenderer.boldTypeface(opts.fontFamily ?: "sans-serif")
+            textAlign = Paint.Align.CENTER
+            letterSpacing = 0.10f
+        }
+        c.drawText(parts.joinToString("  •  "), rect.centerX(), y, p)
+    }
+
+    /** v3.16 DATE_RING layout: a ring around the time with the date on
+     * it and a day-of-month progress arc in the accent colour. */
+    private fun drawDateRing(c: Canvas, rect: RectF, s: DigitalStyle, time: Calendar, opts: DialSettings) {
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        val r = min(rect.width(), rect.height()) * 0.46f
+        val faint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(70, Color.red(s.fg), Color.green(s.fg), Color.blue(s.fg))
+            style = Paint.Style.STROKE
+            strokeWidth = rect.height() * 0.018f
+        }
+        c.drawCircle(cx, cy, r, faint)
+        val daysInMonth = time.getActualMaximum(Calendar.DAY_OF_MONTH)
+        val sweep = 360f * time.get(Calendar.DAY_OF_MONTH) / daysInMonth
+        val arc = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = s.accent
+            style = Paint.Style.STROKE
+            strokeWidth = rect.height() * 0.022f
+            strokeCap = Paint.Cap.ROUND
+        }
+        c.drawArc(RectF(cx - r, cy - r, cx + r, cy + r), -90f, sweep, false, arc)
+        val date = SimpleDateFormat("d MMM", Locale.ENGLISH)
+            .format(time.time).uppercase(Locale.ENGLISH)
+        val dp = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = s.fg
+            textSize = rect.height() * 0.062f
+            typeface = DialRenderer.boldTypeface(opts.fontFamily ?: "sans-serif")
+            textAlign = Paint.Align.CENTER
+            letterSpacing = 0.14f
+        }
+        c.drawText(date, cx, cy - r * 0.78f, dp)
+    }
+
     // ---- core layout ------------------------------------------------------
-    private fun drawInto(c: Canvas, rect: RectF, s: DigitalStyle, time: Calendar, opts: DialSettings, corner: Float) {
+    private fun drawInto(c: Canvas, rect: RectF, s: DigitalStyle, time: Calendar, opts: DialSettings, corner: Float, flip: FlipAnim? = null) {
+        // Flip Clock: no frosted panel — the tiles float on the wallpaper
+        // like the HTC screenshot. Face colour still recolours the tiles
+        // and hands colour the digits, through resolved().
+        if (s.effect == Effect.FLIP) {
+            drawFlip(c, rect, s, time, opts, flip)
+            return
+        }
         drawBackground(c, rect, s, corner, opts)
         val text = timeText(time, opts.hour24, opts.showColon)
         val cx = rect.centerX()
+        val layout = opts.digitalLayout
+        val stackedAll = layout == DigitalLayout.STACKED_ALL
+        val ring = layout == DigitalLayout.DATE_RING
         // Date line takes room below the time; shift the time up a little then.
-        // The date only shows when the style draws one AND the user wants dates.
-        val showDate = s.showDate && opts.dateWindow
-        val cy = rect.centerY() - if (showDate) rect.height() * 0.055f else 0f
-        drawTime(c, rect, cx, cy, text, s, time, opts)
+        // The date only shows when the style draws one AND the user wants dates
+        // AND this layout carries a date line (see layoutShowsDate).
+        // STACKED_ALL stacks three rows, so the time sits higher still.
+        val showDate = layoutShowsDate(s, opts)
+        val cy = rect.centerY() - when {
+            stackedAll -> rect.height() * 0.16f
+            showDate -> rect.height() * 0.055f
+            else -> 0f
+        }
+        if (ring) drawDateRing(c, rect, s, time, opts)
+        // The ring eats the sides, so the time shrinks a little in that layout.
+        drawTime(c, rect, cx, cy, text, s, time, opts, if (ring) 0.78f else 0.88f)
         if (showDate) {
             val date = SimpleDateFormat("EEE d MMM", Locale.ENGLISH)
                 .format(time.time).uppercase(Locale.ENGLISH)
-            val dp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            val dp = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 color = Color.argb(190, Color.red(s.fg), Color.green(s.fg), Color.blue(s.fg))
                 textSize = rect.height() * 0.062f
-                typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                // v3.9.2: date follows the Studio font like the time does.
+                typeface = DialRenderer.boldTypeface(opts.fontFamily ?: "sans-serif")
                 textAlign = Paint.Align.CENTER
                 letterSpacing = 0.14f
             }
-            c.drawText(date, cx, rect.centerY() + rect.height() * 0.30f, dp)
+            c.drawText(date, cx, rect.centerY() + rect.height() * (if (stackedAll) 0.14f else 0.30f), dp)
         }
+        drawInfoLine(c, rect, s, opts, rect.centerY() + rect.height() * when {
+            stackedAll -> 0.30f
+            showDate -> 0.40f
+            else -> 0.30f
+        })
+    }
+
+    // ---- flip clock (v3.9.3) --------------------------------------------
+    /**
+     * The HTC Sense flip clock from his screenshot: two tiles (HH, MM),
+     * bold digits, a split line across each tile, floating on the
+     * wallpaper with no panel. Date line below, Studio font, like the
+     * other digital dials. Time size scales the tiles.
+     *
+     * Animation: only digits that changed move. A changing digit's top
+     * half squashes away (old digit, phase 0→0.5, darkening as it falls)
+     * while the bottom half still shows the old digit; past the midpoint
+     * the top half shows the new digit and the bottom half expands in
+     * (new digit, phase 0.5→1). The bottom switch starts at 0.45 so the
+     * tile is never blank at the midpoint. Phase is eased by the caller
+     * (fast start, soft landing); this function uses it raw.
+     */
+    private fun drawFlip(c: Canvas, rect: RectF, s: DigitalStyle, time: Calendar, opts: DialSettings, flip: FlipAnim?) {
+        val oldTime = flip?.oldTime ?: time
+        val newTime = flip?.newTime ?: time
+        val phase = flip?.phase?.coerceIn(0f, 1f) ?: 1f
+        val hhOld = hourStr(oldTime, opts.hour24)
+        val mmOld = "%02d".format(oldTime.get(Calendar.MINUTE))
+        val hhNew = hourStr(newTime, opts.hour24)
+        val mmNew = "%02d".format(newTime.get(Calendar.MINUTE))
+
+        val showDate = layoutShowsDate(s, opts)
+        val sidePad = rect.width() * 0.035f
+        val gap = rect.width() * 0.035f
+        val tileW = (rect.width() - 2 * sidePad - gap) / 2f
+        val availH = rect.height() * (if (showDate) 0.52f else 0.62f)
+        val tileH = (min(tileW * 0.78f, availH) * opts.digitalScale).coerceIn(rect.height() * 0.20f, availH)
+        val tileTop = rect.centerY() - tileH / 2f - if (showDate) rect.height() * 0.06f else 0f
+        val corner = tileH * 0.09f
+
+        // Digit size: two bold digits fill the tile width.
+        val digitPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = s.fg
+            textAlign = Paint.Align.CENTER
+            typeface = typefaceOf(s, opts)
+        }
+        var ts = tileH * 0.68f
+        digitPaint.textSize = ts
+        while (digitPaint.measureText("88") > tileW * 0.86f && ts > tileH * 0.30f) {
+            ts *= 0.92f
+            digitPaint.textSize = ts
+        }
+
+        val leftX = rect.left + sidePad
+        val rightX = leftX + tileW + gap
+        drawFlipTile(c, RectF(leftX, tileTop, leftX + tileW, tileTop + tileH), hhOld, hhNew, phase, digitPaint, s.bg, corner)
+        drawFlipTile(c, RectF(rightX, tileTop, rightX + tileW, tileTop + tileH), mmOld, mmNew, phase, digitPaint, s.bg, corner)
+
+        // AM / PM for 12-hour mode, small, top-right.
+        if (!opts.hour24) {
+            val ampm = if (newTime.get(Calendar.HOUR_OF_DAY) < 12) "AM" else "PM"
+            val ap = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(200, Color.red(s.accent), Color.green(s.accent), Color.blue(s.accent))
+                textSize = rect.height() * 0.075f
+                typeface = DialRenderer.boldTypeface(opts.fontFamily ?: "sans-serif")
+                textAlign = Paint.Align.RIGHT
+            }
+            c.drawText(ampm, rect.right - sidePad, rect.top + rect.height() * 0.09f, ap)
+        }
+
+        if (showDate) {
+            val date = SimpleDateFormat("EEE d MMM", Locale.ENGLISH)
+                .format(newTime.time).uppercase(Locale.ENGLISH)
+            val dp = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(190, Color.red(s.fg), Color.green(s.fg), Color.blue(s.fg))
+                textSize = rect.height() * 0.062f
+                // v3.9.2: date follows the Studio font like the time does.
+                typeface = DialRenderer.boldTypeface(opts.fontFamily ?: "sans-serif")
+                textAlign = Paint.Align.CENTER
+                letterSpacing = 0.14f
+            }
+            c.drawText(date, rect.centerX(), rect.centerY() + rect.height() * 0.30f, dp)
+        }
+        drawInfoLine(c, rect, s, opts, rect.centerY() + rect.height() * (if (showDate) 0.40f else 0.30f))
+    }
+
+    /** One tile (two digits) with the tactile split-flap look and metallic side hinge pins. */
+    private fun drawFlipTile(c: Canvas, tile: RectF, oldDigits: String, newDigits: String, phase: Float, digitPaint: Paint, tileColor: Int, corner: Float) {
+        val lum = DialRenderer.luminance(tileColor)
+        val darkTile = lum < 0.35f
+        // Stacked card edge + soft drop shadow under the tile.
+        val shadow = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = Color.argb(115, 0, 0, 0) }
+        c.drawRoundRect(
+            RectF(tile.left, tile.top + tile.height() * 0.045f, tile.right, tile.bottom + tile.height() * 0.045f),
+            corner, corner, shadow
+        )
+        // Subtle second flap card peeking beneath
+        c.drawRoundRect(
+            RectF(tile.left + tile.width() * 0.02f, tile.top + tile.height() * 0.02f,
+                tile.right - tile.width() * 0.02f, tile.bottom + tile.height() * 0.022f),
+            corner, corner, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = shade(tileColor, 0.70f) }
+        )
+        // Tile body: top lit, bottom shaded.
+        val body = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = LinearGradient(
+                tile.left, tile.top, tile.left, tile.bottom,
+                intArrayOf(
+                    if (darkTile) Color.rgb(
+                        (Color.red(tileColor) + 18).coerceAtMost(255),
+                        (Color.green(tileColor) + 18).coerceAtMost(255),
+                        (Color.blue(tileColor) + 22).coerceAtMost(255)
+                    ) else shade(tileColor, 1.04f),
+                    tileColor,
+                    shade(tileColor, 0.78f)
+                ),
+                floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
+            )
+        }
+        c.drawRoundRect(tile, corner, corner, body)
+
+        // Subtle crisp rim border around the card
+        c.drawRoundRect(tile, corner, corner, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = if (darkTile) Color.argb(60, 255, 255, 255) else Color.argb(45, 0, 0, 0)
+            style = Paint.Style.STROKE
+            strokeWidth = maxOf(tile.height() * 0.010f, 1.2f)
+        })
+
+        val midY = tile.centerY()
+        for (j in 0..1) {
+            val cellLeft = tile.left + j * tile.width() / 2f
+            val cellRight = cellLeft + tile.width() / 2f
+            val cx = (cellLeft + cellRight) / 2f
+            drawFlipDigit(c, cellLeft, cellRight, tile.top, tile.bottom, midY,
+                oldDigits.getOrElse(j) { ' ' }, newDigits.getOrElse(j) { ' ' }, phase, digitPaint, cx)
+        }
+
+        // Top light, bottom shade — the depth in the photo. Clipped to the tile so the split line stays straight.
+        c.save()
+        c.clipPath(android.graphics.Path().apply {
+            addRoundRect(tile, corner, corner, android.graphics.Path.Direction.CW)
+        })
+        val topLight = Paint().apply {
+            shader = LinearGradient(
+                tile.left, tile.top, tile.left, midY,
+                intArrayOf(Color.argb(32, 255, 255, 255), Color.argb(0, 255, 255, 255)),
+                floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+            )
+        }
+        c.drawRect(tile.left, tile.top, tile.right, midY, topLight)
+        val botShade = Paint().apply {
+            shader = LinearGradient(
+                tile.left, midY, tile.left, tile.bottom,
+                intArrayOf(Color.argb(0, 0, 0, 0), Color.argb(36, 0, 0, 0)),
+                floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+            )
+        }
+        c.drawRect(tile.left, midY, tile.right, tile.bottom, botShade)
+        c.restore()
+
+        // Split line across the tile + metallic side hinge pins
+        val line = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(145, 0, 0, 0)
+            strokeWidth = maxOf(tile.height() * 0.011f, 1.6f)
+        }
+        c.drawLine(tile.left + corner * 0.2f, midY, tile.right - corner * 0.2f, midY, line)
+        val hi = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(80, 255, 255, 255)
+            strokeWidth = maxOf(tile.height() * 0.006f, 1f)
+        }
+        c.drawLine(tile.left + corner * 0.2f, midY + line.strokeWidth, tile.right - corner * 0.2f, midY + line.strokeWidth, hi)
+
+        val hingeW = tile.width() * 0.045f
+        val hingeH = tile.height() * 0.11f
+        val hingePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = if (darkTile) Color.argb(200, 120, 125, 135) else Color.argb(210, 60, 64, 72)
+        }
+        c.drawRoundRect(RectF(tile.left - hingeW * 0.2f, midY - hingeH / 2f, tile.left + hingeW, midY + hingeH / 2f), hingeW * 0.3f, hingeW * 0.3f, hingePaint)
+        c.drawRoundRect(RectF(tile.right - hingeW, midY - hingeH / 2f, tile.right + hingeW * 0.2f, midY + hingeH / 2f), hingeW * 0.3f, hingeW * 0.3f, hingePaint)
+    }
+
+    /** One digit inside a tile, split at midY. Only animates when the
+     * digit actually changed; otherwise it is drawn plain. */
+    private fun drawFlipDigit(c: Canvas, left: Float, right: Float, top: Float, bottom: Float, midY: Float, oldCh: Char, newCh: Char, phase: Float, p: Paint, cx: Float) {
+        // Baseline that centres the digit on the split line.
+        val baseY = midY - (p.fontMetrics.ascent + p.fontMetrics.descent) / 2f
+        if (oldCh == newCh || phase >= 1f) {
+            c.drawText(newCh.toString(), cx, baseY, p)
+            return
+        }
+        if (phase <= 0f) {
+            c.drawText(oldCh.toString(), cx, baseY, p)
+            return
+        }
+        // Top half: old digit squashes away (0→0.5), then the new digit.
+        c.save()
+        c.clipRect(left, top, right, midY)
+        if (phase < 0.5f) {
+            val sy = 1f - phase * 2f
+            c.save()
+            c.translate(0f, midY)
+            c.scale(1f, sy)
+            c.translate(0f, -midY)
+            c.drawText(oldCh.toString(), cx, baseY, p)
+            c.restore()
+            // The falling flap goes dark.
+            c.drawRect(left, top, right, midY,
+                Paint().apply { color = Color.argb((phase * 2f * 110f).toInt(), 0, 0, 0) })
+        } else {
+            c.drawText(newCh.toString(), cx, baseY, p)
+        }
+        c.restore()
+        // Bottom half: old digit until 0.45, then the new digit expands in.
+        c.save()
+        c.clipRect(left, midY, right, bottom)
+        if (phase < 0.45f) {
+            c.drawText(oldCh.toString(), cx, baseY, p)
+        } else {
+            val sy = ((phase - 0.45f) / 0.55f).coerceIn(0f, 1f)
+            c.save()
+            c.translate(0f, midY)
+            c.scale(1f, sy)
+            c.translate(0f, -midY)
+            c.drawText(newCh.toString(), cx, baseY, p)
+            c.restore()
+            val fade = ((1f - sy) * 90f).toInt()
+            if (fade > 0) {
+                c.drawRect(left, midY, right, bottom,
+                    Paint().apply { color = Color.argb(fade, 0, 0, 0) })
+            }
+        }
+        c.restore()
     }
 
     // Frosted-glass background: the style's own colour at ~60% opacity, so
@@ -246,7 +666,7 @@ object DigitalDials {
             }
             Texture.NEON -> {
                 c.drawRect(rect, Paint().apply { color = glass })
-                val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                val glow = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                     color = s.accent
                     style = Paint.Style.STROKE
                     strokeWidth = rect.height() * 0.02f
@@ -265,7 +685,7 @@ object DigitalDials {
 
     // ---- time drawing -----------------------------------------------------
     private fun basePaint(s: DigitalStyle, textSize: Float, opts: DialSettings): Paint =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = s.fg
             this.textSize = textSize
             typeface = typefaceOf(s, opts)
@@ -276,7 +696,7 @@ object DigitalDials {
     private fun baseline(p: Paint, cy: Float): Float =
         cy - (p.fontMetrics.ascent + p.fontMetrics.descent) / 2f
 
-    private fun drawTime(c: Canvas, rect: RectF, cx: Float, cy: Float, text: String, s: DigitalStyle, time: Calendar, opts: DialSettings) {
+    private fun drawTime(c: Canvas, rect: RectF, cx: Float, cy: Float, text: String, s: DigitalStyle, time: Calendar, opts: DialSettings, maxWFrac: Float = 0.88f) {
         // Stacked layout returns where the minutes line sits, so the
         // seconds suffix and AM/PM can hang off it instead of the centre.
         val stackedInfo: StackedInfo? = when (s.effect) {
@@ -284,7 +704,7 @@ object DigitalDials {
                 drawCustomDigits(c, rect, cx, cy, text, s)
                 null
             }
-            else -> drawTextTime(c, rect, cx, cy, text, s, opts)
+            else -> drawTextTime(c, rect, cx, cy, text, s, opts, maxWFrac)
         }
         // Small live seconds suffix (":SS") when the user wants a ticking
         // digital. Drawn right after the time at ~40% size, in the same
@@ -294,10 +714,11 @@ object DigitalDials {
         var secondsW = 0f
         if (opts.secondHand) {
             val ss = ":%02d".format(time.get(Calendar.SECOND))
-            val sp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            val sp = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 color = s.fg
                 textSize = rect.height() * 0.16f
-                typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                // v3.9.2: seconds suffix follows the Studio font.
+                typeface = DialRenderer.boldTypeface(opts.fontFamily ?: "sans-serif")
                 textAlign = Paint.Align.LEFT
             }
             if (stackedInfo != null) {
@@ -307,7 +728,7 @@ object DigitalDials {
                     secondsW = sp.measureText(ss) + rect.width() * 0.02f
                 }
             } else {
-                val tw = timeWidthEstimate(rect, text, s, opts)
+                val tw = timeWidthEstimate(rect, text, s, opts, maxWFrac)
                 val sx = cx + tw / 2f + rect.width() * 0.02f
                 if (sx + sp.measureText(ss) < rect.right - rect.width() * 0.02f) {
                     c.drawText(ss, sx, baseline(sp, cy), sp)
@@ -318,10 +739,11 @@ object DigitalDials {
         // Small AM / PM marker for 12-hour mode (drawn after the time, top-right).
         if (!opts.hour24) {
             val ampm = if (time.get(Calendar.HOUR_OF_DAY) < 12) "AM" else "PM"
-            val ap = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            val ap = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 color = Color.argb(200, Color.red(s.accent), Color.green(s.accent), Color.blue(s.accent))
                 textSize = rect.height() * 0.075f
-                typeface = Typeface.create("sans-serif", Typeface.BOLD)
+                // v3.9.2: AM/PM follows the Studio font.
+                typeface = DialRenderer.boldTypeface(opts.fontFamily ?: "sans-serif")
                 textAlign = Paint.Align.LEFT
             }
             if (stackedInfo != null) {
@@ -330,7 +752,7 @@ object DigitalDials {
                     c.drawText(ampm, ax, stackedInfo.mmBaseline, ap)
                 }
             } else {
-                val tw = timeWidthEstimate(rect, text, s, opts)
+                val tw = timeWidthEstimate(rect, text, s, opts, maxWFrac)
                 val ax = cx + tw / 2f + rect.width() * 0.02f + secondsW
                 if (ax + ap.measureText(ampm) < rect.right - rect.width() * 0.03f) {
                     c.drawText(ampm, ax, cy - rect.height() * 0.10f, ap)
@@ -340,7 +762,7 @@ object DigitalDials {
     }
 
     /** Rough width of the drawn time, used to place the AM/PM marker. */
-    private fun timeWidthEstimate(rect: RectF, text: String, s: DigitalStyle, opts: DialSettings): Float {
+    private fun timeWidthEstimate(rect: RectF, text: String, s: DigitalStyle, opts: DialSettings, maxWFrac: Float = 0.88f): Float {
         return when (s.effect) {
             Effect.PIXEL, Effect.DOTS, Effect.SEGMENT, Effect.BLOCK -> {
                 val cellH = rect.height() * 0.52f
@@ -349,7 +771,15 @@ object DigitalDials {
                 cellW * 4 + cellW * 0.5f + gap * 4
             }
             else -> {
-                val p = basePaint(s, rect.height() * 0.40f, opts)
+                var ts = rect.height() * 0.42f * opts.digitalScale
+                val maxW = rect.width() * maxWFrac
+                var p = basePaint(s, ts, opts)
+                applyEffect(p, s, ts, rect)
+                while (p.measureText(text) > maxW && ts > rect.height() * 0.10f) {
+                    ts *= 0.92f
+                    p = basePaint(s, ts, opts)
+                    applyEffect(p, s, ts, rect)
+                }
                 p.measureText(text)
             }
         }
@@ -366,7 +796,9 @@ object DigitalDials {
         val parts = text.split(':', ' ').filter { it.isNotEmpty() }
         val hh = parts.getOrElse(0) { "--" }
         val mm = parts.getOrElse(1) { "--" }
-        var ts = rect.height() * 0.30f * opts.digitalScale
+        val showDate = s.showDate && opts.dateWindow
+        val maxTsByH = if (showDate) rect.height() * 0.32f else rect.height() * 0.40f
+        var ts = minOf(rect.height() * 0.30f * opts.digitalScale, maxTsByH)
         val maxW = rect.width() * 0.80f
         var p = basePaint(s, ts, opts)
         applyEffect(p, s, ts, rect)
@@ -383,13 +815,13 @@ object DigitalDials {
         return StackedInfo(p.measureText(mm), baseline(p, mmCy))
     }
 
-    private fun drawTextTime(c: Canvas, rect: RectF, cx: Float, cy: Float, text: String, s: DigitalStyle, opts: DialSettings): StackedInfo? {
+    private fun drawTextTime(c: Canvas, rect: RectF, cx: Float, cy: Float, text: String, s: DigitalStyle, opts: DialSettings, maxWFrac: Float = 0.88f): StackedInfo? {
         if (opts.digitalLayout == DigitalLayout.STACKED) {
             return drawStackedTime(c, rect, cx, cy, text, s, opts)
         }
         // Shrink until the whole time fits the face width (never clip).
         var ts = rect.height() * 0.42f * opts.digitalScale
-        val maxW = rect.width() * 0.88f
+        val maxW = rect.width() * maxWFrac
         var p = basePaint(s, ts, opts)
         applyEffect(p, s, ts, rect)
         while (p.measureText(text) > maxW && ts > rect.height() * 0.10f) {
@@ -456,7 +888,7 @@ object DigitalDials {
             Effect.GEOMETRIC -> {
                 c.drawText(text, cx, baseline(p, cy), p)
                 // Three accent dots floating over the digits — the "orbit" look.
-                val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = s.accent }
+                val dot = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = s.accent }
                 val w = p.measureText(text)
                 c.drawCircle(cx - w * 0.30f, cy - ts * 0.42f, ts * 0.085f, dot)
                 c.drawCircle(cx + w * 0.08f, cy + ts * 0.42f, ts * 0.085f, dot)
@@ -510,8 +942,8 @@ object DigitalDials {
         val colW = colonW * scale
         val top = cy - ch / 2f
         var x = cx - (cw * 4 + colW + gp * 4) / 2f
-        val on = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = s.fg }
-        val off = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(22, Color.red(s.fg), Color.green(s.fg), Color.blue(s.fg)) }
+        val on = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = s.fg }
+        val off = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = Color.argb(22, Color.red(s.fg), Color.green(s.fg), Color.blue(s.fg)) }
         for (ch2 in text) {
             when (ch2) {
                 ':' -> {

@@ -12,10 +12,14 @@ import android.view.Surface
  * (call nativeSetSurface again), -1 = error.
  */
 object SlatsVulkanNative {
+    @Volatile
     private var loadTried = false
+
+    @Volatile
     private var loadOk = false
 
     /** True when the native library loads AND the device has a Vulkan runtime. */
+    @Synchronized
     fun isAvailable(): Boolean {
         if (!loadTried) {
             loadTried = true

@@ -56,16 +56,17 @@ float ringGlyph(vec2 p, float ringR, float baseAngle, int cellBase,
     if (abs(dr) > halfH) return 0.0;
     // Angle clockwise from the top, degrees (y-down space, like Canvas).
     float ang = degrees(atan(p.y, p.x)) + 90.0;
-    float local = mod(ang - baseAngle, 360.0);
-    float idx = floor(local / 30.0);
-    // Offset from the number's centre, wrapped to [-15, 15] degrees.
-    float d = mod(local - idx * 30.0 + 15.0, 30.0) - 15.0;
+    // Shift by +15 deg so each 30-deg sector is centered on its number (0, 30, 60...).
+    float shifted = mod(ang - baseAngle + 15.0, 360.0);
+    int idx = int(floor(shifted / 30.0)) % 12;
+    // Offset from the number's centre, in [-15, 15) degrees.
+    float d = mod(shifted, 30.0) - 15.0;
     float dt = radians(d) * ringR;
     if (abs(dt) > halfW) return 0.0;
     // Glyph-local coords: the digit's top points outward (gy up = -dr),
     // its right side points clockwise (gx = dt).
     vec2 gl = vec2(dt / halfW, -dr / halfH);
-    return glyph(cellBase + int(idx), gl);
+    return glyph(cellBase + idx, gl);
 }
 
 float sdRoundBox(vec2 p, vec2 b, float r) {
@@ -73,7 +74,7 @@ float sdRoundBox(vec2 p, vec2 b, float r) {
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-// "over" compositing in straight-alpha space.
+// "over" compositing in premultiplied-alpha space.
 void over(inout vec3 col, inout float a, vec3 src, float srcA) {
     col = src * srcA + col * (1.0 - srcA);
     a = srcA + a * (1.0 - srcA);
@@ -81,9 +82,10 @@ void over(inout vec3 col, inout float a, vec3 src, float srcA) {
 
 void main() {
     vec2 res = vec2(pc.resX, pc.resY);
-    // y-down coords like Canvas, half-height = 1.
-    vec2 p = (gl_FragCoord.xy - 0.5 * res) / (0.5 * res.y);
-    p.y = -p.y;
+    // y-down coords like Canvas (Vulkan gl_FragCoord.y is already top-down).
+    // Normalize by min(res.x, res.y) so portrait viewports don't clip horizontally.
+    float halfMin = 0.5 * max(min(res.x, res.y), 1.0);
+    vec2 p = (gl_FragCoord.xy - 0.5 * res) / halfMin;
 
     vec3 col = vec3(0.0);
     float a = 0.0;
@@ -93,55 +95,60 @@ void main() {
     over(col, a, vec3(0.0), 0.27 * (1.0 - smoothstep(0.88, 0.93, shR)));
 
     float r = length(p);
+    float aa = fwidth(r) * 1.5 + 0.001;
 
     // Red rim disc.
     over(col, a, RED, 1.0 - smoothstep(0.905, 0.915, r));
     // Darker red edge ring near the rim.
     float rimBand = 1.0 - smoothstep(0.0, 0.004,
         abs(r - 0.907) - 0.0055);
-    over(col, a, RED_DARK, rimBand * step(r, 0.915));
+    over(col, a, RED_DARK, rimBand * (1.0 - smoothstep(0.912, 0.916, r)));
     // White face.
-    over(col, a, vec3(1.0), 1.0 - smoothstep(0.797, 0.803, r));
+    float faceMask = 1.0 - smoothstep(0.797, 0.803, r);
+    over(col, a, vec3(1.0), faceMask);
     // Faint dark stroke where the face meets the rim.
     float faceEdge = 1.0 - smoothstep(0.0, 0.003, abs(r - 0.80) - 0.0025);
-    over(col, a, vec3(0.0), 0.35 * faceEdge * step(r, 0.81));
+    over(col, a, vec3(0.0), 0.35 * faceEdge * (1.0 - smoothstep(0.805, 0.812, r)));
 
     // Faint grey ring circles.
     float rings = 0.0;
     rings += 1.0 - smoothstep(0.0, 0.003, abs(r - 0.704) - 0.0032);
     rings += 1.0 - smoothstep(0.0, 0.003, abs(r - 0.528) - 0.0032);
     rings += 1.0 - smoothstep(0.0, 0.003, abs(r - 0.336) - 0.0032);
-    over(col, a, vec3(0.0), 0.27 * clamp(rings, 0.0, 1.0) * step(r, 0.81));
+    float innerMask = 1.0 - smoothstep(0.805 - aa, 0.805 + aa, r);
+    over(col, a, vec3(0.0), 0.27 * clamp(rings, 0.0, 1.0) * innerMask);
 
     // Rotating number rings (behind the slats).
     float hourInk = ringGlyph(p, 0.616, pc.hourAngle, 0, 0.070, 0.055);
     float minInk = ringGlyph(p, 0.432, pc.minuteAngle, 12, 0.060, 0.047);
     float ink = clamp(hourInk + minInk, 0.0, 1.0);
-    over(col, a, INK, ink * step(r, 0.81));
+    over(col, a, INK, ink * innerMask);
 
     // Vertical red slats across the face: 30 stripes, 42% duty.
-    // (pitch-barW)/2 = 0.29 of the pitch; the bar spans [0.29, 0.71].
     float pitch = 2.0 * 0.80 / 30.0;
     float fx = fract((p.x + 0.80) / pitch);
     float edge = min(abs(fx - 0.29), abs(fx - 0.71)) * pitch;
     float inSlat = 1.0 - smoothstep(0.0, 0.006, edge);
-    over(col, a, RED, inSlat * step(r, 0.80));
+    over(col, a, RED, inSlat * faceMask);
 
     // Capsule window: white rounded rect, red rim, real HH MM digits.
     vec2 capC = vec2(0.348, 0.0);
     vec2 capHalf = vec2(0.412, 0.152);
     float capD = sdRoundBox(p - capC, capHalf, 0.152);
     float capAA = fwidth(capD) * 1.5 + 0.0005;
-    over(col, a, vec3(1.0), 1.0 - smoothstep(-capAA, capAA, capD));
+    float capInside = 1.0 - smoothstep(-capAA, capAA, capD);
+    over(col, a, vec3(1.0), capInside);
     float capBorder = smoothstep(0.0, capAA, capD) *
                       (1.0 - smoothstep(0.0176 - capAA, 0.0176 + capAA, capD));
     over(col, a, RED, capBorder);
 
     // Capsule digits: "HH MM", 5 slots, the middle one a space.
-    int d0 = int(pc.capHour) / 10;
-    int d1 = int(pc.capHour) - d0 * 10;
-    int d3 = int(pc.capMinute) / 10;
-    int d4 = int(pc.capMinute) - d3 * 10;
+    int hh = clamp(int(pc.capHour), 0, 99);
+    int mm = clamp(int(pc.capMinute), 0, 99);
+    int d0 = clamp(hh / 10, 0, 9);
+    int d1 = clamp(hh - d0 * 10, 0, 9);
+    int d3 = clamp(mm / 10, 0, 9);
+    int d4 = clamp(mm - d3 * 10, 0, 9);
     float capInk = 0.0;
     vec2 q;
     q = vec2((p.x - (0.348 - 2.0 * 0.106)) / 0.048, p.y / 0.088);
@@ -152,8 +159,8 @@ void main() {
     if (max(abs(q.x), abs(q.y)) <= 1.0) capInk += glyph(24 + d3, q);
     q = vec2((p.x - (0.348 + 2.0 * 0.106)) / 0.048, p.y / 0.088);
     if (max(abs(q.x), abs(q.y)) <= 1.0) capInk += glyph(24 + d4, q);
-    over(col, a, INK, clamp(capInk, 0.0, 1.0) * step(capD, 0.0));
+    over(col, a, INK, clamp(capInk, 0.0, 1.0) * capInside);
 
-    // Premultiplied output for the PRE_MULTIPLIED swapchain.
-    outColor = vec4(col * a, a);
+    // `col` is already premultiplied by `over()`; do not multiply by `a` again.
+    outColor = vec4(col, a);
 }

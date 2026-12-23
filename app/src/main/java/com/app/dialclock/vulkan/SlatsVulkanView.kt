@@ -3,6 +3,7 @@ package com.app.dialclock.vulkan
 import android.content.Context
 import android.graphics.PixelFormat
 import android.util.AttributeSet
+import android.util.Log
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import com.app.dialclock.DialPrefs
@@ -10,17 +11,11 @@ import com.app.dialclock.SlatsDial
 import java.util.Calendar
 
 /**
- * Slats preview rendered by Vulkan (Atmo's one-pass engine + the Slats
- * fragment shader) on a translucent SurfaceView, so the clock sits on the
- * frosted card exactly like the Canvas bitmap previews.
+ * Slats preview rendered by Vulkan on a translucent SurfaceView.
  *
- * A render thread drives it at ~30 fps: the ring angles come from
- * SlatsDial.spinAngles (video speed: minute ring 6 deg/s, hour ring
- * 0.5 deg/s) and the capsule always shows the real current HH MM.
- *
- * Any fatal Vulkan failure calls [onError] once; the caller then falls
- * back to the Canvas bitmap preview. The widget never uses this view —
- * widgets are bitmaps, and Canvas stays their renderer.
+ * All native engine calls (create, setSurface, uploadAtlas, render, destroy)
+ * are owned by the render thread or guarded by [handleLock] so surface
+ * destruction can never race with an in-flight native call.
  */
 class SlatsVulkanView @JvmOverloads constructor(
     context: Context,
@@ -29,6 +24,8 @@ class SlatsVulkanView @JvmOverloads constructor(
 ) : SurfaceView(context, attrs, defStyleAttr), SurfaceHolder.Callback {
 
     var onError: (() -> Unit)? = null
+
+    private val handleLock = Any()
 
     @Volatile
     private var handle: Long = 0L
@@ -43,32 +40,39 @@ class SlatsVulkanView @JvmOverloads constructor(
     private var running: Boolean = false
 
     private var renderThread: Thread? = null
+    @Volatile
     private var errorReported: Boolean = false
     private val hour24: Boolean = DialPrefs.settings(context).hour24
 
     init {
-        // Translucent format + on top: the Vulkan surface blends over the
-        // frosted card (premultiplied alpha from the engine), and nothing
-        // from the window covers it.
         holder.setFormat(PixelFormat.TRANSLUCENT)
-        setZOrderOnTop(true)
+        setZOrderMediaOverlay(true)
         holder.addCallback(this)
     }
 
     private fun fail() {
         if (errorReported) return
         errorReported = true
-        stopRender()
-        onError?.invoke()
+        try {
+            val diag = SlatsVulkanNative.nativeDrainDiagnostics()
+            if (diag.isNotBlank()) Log.w("SlatsVulkan", diag)
+        } catch (_: Throwable) {
+        }
+        running = false
+        post { onError?.invoke() }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        stopRender()
+        errorReported = false
         val engine = SlatsVulkanNative.nativeCreate(context.assets)
         if (engine == 0L) {
             fail()
             return
         }
-        handle = engine
+        synchronized(handleLock) {
+            handle = engine
+        }
         startRender()
     }
 
@@ -90,84 +94,102 @@ class SlatsVulkanView @JvmOverloads constructor(
         if (running) return
         running = true
         renderThread = Thread({
-            var failures = 0
-            while (running) {
-                val h = handle
-                val w = surfaceW
-                val ht = surfaceH
-                if (h == 0L || w <= 0 || ht <= 0) {
-                    sleepQuietly(50)
-                    continue
-                }
-                // (Re)bind the surface after creation or an out-of-date
-                // swapchain; the atlas must be re-uploaded each time, as
-                // destroying the surface destroys the engine's textures.
-                if (!SlatsVulkanNative.nativeSetSurface(h, holder.surface, w, ht)) {
-                    if (++failures >= 3) {
-                        fail()
-                        return@Thread
+            var ownedHandle = 0L
+            try {
+                var failures = 0
+                while (running) {
+                    val h = handle
+                    ownedHandle = h
+                    val w = surfaceW
+                    val ht = surfaceH
+                    if (h == 0L || w <= 0 || ht <= 0) {
+                        sleepQuietly(50)
+                        continue
                     }
-                    sleepQuietly(100)
-                    continue
-                }
-                if (!SlatsVulkanNative.nativeUploadAtlas(h, SlatsAtlas.bitmap())) {
-                    if (++failures >= 3) {
-                        fail()
-                        return@Thread
+                    if (!SlatsVulkanNative.nativeSetSurface(h, holder.surface, w, ht)) {
+                        if (++failures >= 3) {
+                            fail()
+                            return@Thread
+                        }
+                        sleepQuietly(100)
+                        continue
                     }
-                    sleepQuietly(100)
-                    continue
-                }
-                failures = 0
-                // Frame loop for this surface binding.
-                while (running && handle == h && surfaceW == w && surfaceH == ht) {
-                    val now = System.currentTimeMillis()
-                    val cal = Calendar.getInstance().apply { timeInMillis = now }
-                    val (hourAngle, minuteAngle) = SlatsDial.spinAngles(now)
-                    val hour = if (hour24) {
-                        cal.get(Calendar.HOUR_OF_DAY)
-                    } else {
-                        val v = cal.get(Calendar.HOUR)
-                        if (v == 0) 12 else v
+                    if (!SlatsVulkanNative.nativeUploadAtlas(h, SlatsAtlas.bitmap())) {
+                        if (++failures >= 3) {
+                            fail()
+                            return@Thread
+                        }
+                        sleepQuietly(100)
+                        continue
                     }
-                    val minute = cal.get(Calendar.MINUTE)
-                    SlatsVulkanNative.nativeSetParams(
-                        h, hourAngle, minuteAngle,
-                        hour.toFloat(), minute.toFloat(),
-                        w.toFloat() / ht.toFloat(), w.toFloat(), ht.toFloat()
-                    )
-                    when (SlatsVulkanNative.nativeRender(h)) {
-                        0 -> failures = 0 // presented
-                        1 -> break // swapchain out of date: rebind above
-                        else -> {
-                            if (++failures >= 5) {
-                                fail()
-                                return@Thread
+                    failures = 0
+                    while (running && handle == h && surfaceW == w && surfaceH == ht) {
+                        val now = System.currentTimeMillis()
+                        val cal = Calendar.getInstance().apply { timeInMillis = now }
+                        val (hourAngle, minuteAngle) = SlatsDial.spinAngles(now)
+                        val hour = if (hour24) {
+                            cal.get(Calendar.HOUR_OF_DAY)
+                        } else {
+                            val v = cal.get(Calendar.HOUR)
+                            if (v == 0) 12 else v
+                        }
+                        val minute = cal.get(Calendar.MINUTE)
+                        SlatsVulkanNative.nativeSetParams(
+                            h, hourAngle, minuteAngle,
+                            hour.toFloat(), minute.toFloat(),
+                            w.toFloat() / ht.toFloat(), w.toFloat(), ht.toFloat()
+                        )
+                        when (SlatsVulkanNative.nativeRender(h)) {
+                            0 -> failures = 0
+                            1 -> break
+                            else -> {
+                                if (++failures >= 5) {
+                                    fail()
+                                    return@Thread
+                                }
                             }
                         }
+                        sleepQuietly(33)
                     }
-                    sleepQuietly(33)
                 }
+            } finally {
+                destroyHandleLocked(ownedHandle)
             }
         }, "SlatsVulkanRender").also { it.start() }
+    }
+
+    // Destroys exactly the handle passed in — never whatever happens to be
+    // current. The field is cleared only if it still holds this handle, so a
+    // late-exiting old render thread can never destroy a newer engine.
+    private fun destroyHandleLocked(h: Long) {
+        synchronized(handleLock) {
+            if (handle == h) handle = 0L
+            if (h != 0L) {
+                try {
+                    SlatsVulkanNative.nativeDestroySurface(h)
+                } catch (_: Throwable) {
+                }
+                try {
+                    SlatsVulkanNative.nativeDestroy(h)
+                } catch (_: Throwable) {
+                }
+            }
+        }
     }
 
     private fun stopRender() {
         running = false
         val thread = renderThread
-        // Never join ourselves: fail() can run on the render thread.
-        if (thread != null && Thread.currentThread() != thread) thread.join(500)
         renderThread = null
-        val h = handle
-        handle = 0L
-        if (h != 0L) {
+        if (thread != null && Thread.currentThread() != thread) {
             try {
-                SlatsVulkanNative.nativeDestroySurface(h)
-            } catch (_: Throwable) {
+                thread.join(6000)
+            } catch (_: InterruptedException) {
             }
-            try {
-                SlatsVulkanNative.nativeDestroy(h)
-            } catch (_: Throwable) {
+            if (!thread.isAlive) {
+                // The thread's finally already destroyed its own handle;
+                // this only covers a handle left behind if the thread never ran.
+                destroyHandleLocked(handle)
             }
         }
     }

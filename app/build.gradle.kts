@@ -11,9 +11,9 @@ android {
     defaultConfig {
         applicationId = "com.app.dialclock"
         minSdk = 26
-        targetSdk = 33
-        versionCode = 24
-        versionName = "3.3"
+        targetSdk = 34
+        versionCode = 78
+        versionName = "4.0"
     }
 
     buildFeatures {
@@ -42,7 +42,12 @@ android {
         getByName("debug") {
         }
         getByName("release") {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
 }

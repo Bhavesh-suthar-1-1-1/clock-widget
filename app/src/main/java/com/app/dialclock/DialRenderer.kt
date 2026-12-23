@@ -13,6 +13,7 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Build
 import java.util.Calendar
+import java.util.TimeZone
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.pow
@@ -20,6 +21,13 @@ import kotlin.math.sin
 
 /** Draws every dial onto a Bitmap. One renderer is shared by the widget and the in-app previews. */
 object DialRenderer {
+
+    // TEST build: font chosen for the dial being rendered (per-dial picker).
+    // Set at every render entry; paint()/chosenTypeface() read it so the
+    // chosen typeface reaches numerals and text on every dial kind.
+    @Volatile var currentFont: String? = null
+    fun chosenTypeface(fallback: Typeface): Typeface =
+        currentFont?.let { boldTypeface(it) } ?: fallback
 
     /**
      * v3.5: slimmer body on every dial — the face grew (0.385 -> 0.405) and
@@ -29,9 +37,10 @@ object DialRenderer {
     private const val FACE_R_FRAC = 0.405f
     private const val CASE_R_FRAC = 0.44f
 
-    /** Full render, hands included — what the widget and the previews use. */
-    fun render(dial: Dial, sizePx: Int, time: Calendar, opts: DialSettings = DialSettings()): Bitmap =
-        renderInternal(dial, sizePx, time, opts, includeHands = true)
+    /** Full render, hands included — what the widget and the previews use.
+     * [flip] animates the Flip Clock (v3.9.3): null = the static look. */
+    fun render(dial: Dial, sizePx: Int, time: Calendar, opts: DialSettings = DialSettings(), flip: DigitalDials.FlipAnim? = null): Bitmap =
+        renderInternal(dial, sizePx, time, opts, includeHands = true, flip = flip)
 
     /**
      * Face only: everything EXCEPT the hands (strap, case, face, numerals,
@@ -48,6 +57,7 @@ object DialRenderer {
      */
     fun drawHandsOnto(bmp: Bitmap, dial: Dial, time: Calendar, opts: DialSettings = DialSettings()) {
         val d = dial.withShape(opts.shape).let { it.copy(face = opts.faceColor ?: it.face, hands = opts.handsColor ?: it.hands, accent = opts.accentColor ?: it.accent) }
+            .let { applyDayNight(it, time, opts) }
         val size = bmp.width
         val mid = size / 2f
         val c = Canvas(bmp)
@@ -64,8 +74,48 @@ object DialRenderer {
 
     /** Dials whose main hands can live-tick once per second. */
     fun hasLiveHands(dial: Dial): Boolean = when (dial.kind) {
-        DialKind.ANALOG, DialKind.MOON, DialKind.FRENCH_OVAL, DialKind.SEMPER -> true
+        DialKind.ANALOG, DialKind.MOON, DialKind.FRENCH_OVAL, DialKind.SEMPER, DialKind.CHRONO -> true
         else -> false
+    }
+
+    /**
+     * Auto day & night (v3.9.5): null = Auto is off — the dial keeps its
+     * own colours. True = night phase (dark faces), false = day phase
+     * (light faces). The Studio's Day/Night preview buttons override the
+     * live phase without persisting anything.
+     */
+    fun dayNightNight(time: Calendar, opts: DialSettings): Boolean? {
+        opts.dayNightPreview?.let { return it == "NIGHT" }
+        if (!opts.dayNightAuto) return null
+        val h = time.get(Calendar.HOUR_OF_DAY)
+        return h >= 19 || h < 6
+    }
+
+    /** Apply the auto day/night mapping to a dial's effective colours.
+     * Only the kinds whose face is a plain colour get it: Slats draws its
+     * own look, the word / classic-digital layouts paint fixed colours,
+     * and digital styles go through their own resolved() path. The face
+     * flips light↔dark by phase; the hands and accent are then re-checked
+     * for contrast against the new face, so they stay readable — a
+     * colour that already contrasts is kept, so the dial's own look
+     * survives whenever it already fits the phase. */
+    private fun applyDayNight(d: Dial, time: Calendar, opts: DialSettings): Dial {
+        val night = dayNightNight(time, opts) ?: return d
+        if (d.kind != DialKind.ANALOG && d.kind != DialKind.MOON &&
+            d.kind != DialKind.FRENCH_OVAL && d.kind != DialKind.SEMPER &&
+            d.kind != DialKind.KLOKERS
+        ) return d
+        val face = if (night) {
+            if (luminance(d.face) > 0.5f) 0xFF1C1C1E.toInt() else d.face
+        } else {
+            if (luminance(d.face) < 0.5f) 0xFFFFFFFF.toInt() else d.face
+        }
+        val faceLum = luminance(face)
+        return d.copy(
+            face = face,
+            hands = readableTextOn(d.hands, faceLum, 1f, faceLum),
+            accent = readableTextOn(d.accent, faceLum, 1f, faceLum)
+        )
     }
 
     /**
@@ -91,8 +141,12 @@ object DialRenderer {
      * Hybrids (pulse + mini-analog second hand), digital styles with seconds on (":SS"
      * suffix). Analog kinds use the cached face + drawHandsOnto path. */
     fun needsFullSecondRender(dial: Dial, opts: DialSettings = DialSettings()): Boolean =
-        dial.kind == DialKind.SLATS || dial.kind == DialKind.KLOKERS || dial.kind == DialKind.HYBRID ||
-        (dial.kind == DialKind.DIGITAL_STYLE && opts.secondHand)
+        dial.kind == DialKind.SLATS ||
+        (dial.kind == DialKind.KLOKERS && opts.secondHand) ||
+        (dial.kind == DialKind.HYBRID && opts.secondHand) ||
+        (dial.kind == DialKind.NOIR24 && opts.secondHand) ||
+        (dial.kind == DialKind.NOTHING && opts.secondHand) ||
+        (dial.kind == DialKind.DIGITAL_STYLE && opts.secondHand && dial.style != "flip01")
 
     /** Face alpha actually drawn: a solid face is fully opaque, so the
      * preview colours ARE the widget colours on any wallpaper. */
@@ -116,16 +170,78 @@ object DialRenderer {
 
     /** Typeface at a Studio weight (0 = Thin, 1 = Bold). weight01 maps to
      * a 100..900 font weight on API 28+; below that, bold kicks in past 0.6.
-     * Pass italic through so slanted styles keep their slant. */
+     * Pass italic through so slanted styles keep their slant.
+     *
+     * v3.9.2: resolved BY NAME with Typeface.Builder. The old code did
+     * Typeface.create(family, NORMAL) then create(base, weight, italic) —
+     * that weight overload drops the family name, so every named variant
+     * (sans-serif-light / thin / medium / black) collapsed to generic
+     * sans-serif and the first six Studio fonts all looked identical.
+     * Builder keeps the family and picks the closest weight inside it,
+     * so the slider still moves within a generic family (sans-serif
+     * Thin..Black) while a named family keeps its own weight. */
     fun weightedTypeface(family: String, weight01: Float, italic: Boolean): Typeface {
         val w = (100 + weight01.coerceIn(0f, 1f) * 800).toInt().coerceIn(100, 900)
-        val base = Typeface.create(family, Typeface.NORMAL)
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            // The weight overload takes a Typeface, not a family name.
-            Typeface.create(base, w, italic)
-        } else {
-            Typeface.create(base, if (w >= 600) Typeface.BOLD else Typeface.NORMAL)
+        // v3.9.4: a bundled font key ("bundled:bebas" ...) resolves from the
+        // asset cache. Typeface.create(base, weight, italic) (API 28+) moves
+        // a variable font along its wght axis for real; a static face
+        // (Bebas, Pacifico) has one weight, so the slider leaves it alone.
+        // Below API 28 the weight collapses to a BOLD/NORMAL style, which
+        // for a single-weight face is the same face either way.
+        BundledFonts.typeface(family)?.let { base ->
+            return try {
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
+                    Typeface.create(base, w, italic)
+                } else {
+                    val style = when {
+                        italic && w >= 600 -> Typeface.BOLD_ITALIC
+                        italic -> Typeface.ITALIC
+                        w >= 600 -> Typeface.BOLD
+                        else -> Typeface.NORMAL
+                    }
+                    Typeface.create(base, style)
+                }
+            } catch (_: Exception) {
+                base
+            }
         }
+        return try {
+            val base = Typeface.create(family, Typeface.NORMAL)
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                Typeface.create(base, w, italic)
+            } else {
+                val style = when {
+                    italic && w >= 600 -> Typeface.BOLD_ITALIC
+                    italic -> Typeface.ITALIC
+                    w >= 600 -> Typeface.BOLD
+                    else -> Typeface.NORMAL
+                }
+                Typeface.create(family, style)
+            }
+        } catch (_: Exception) {
+            Typeface.DEFAULT
+        }
+    }
+
+    /** Fixed bold draw for a stored Studio font family (date lines, AM/PM,
+     * seconds suffix, hybrid date chip). Bundled keys come from the asset
+     * cache — variable faces at weight 700, static faces at their own
+     * weight; anything else goes through Typeface.create, so a dial saved
+     * with a removed system family (e.g. "sans-serif-light") still renders
+     * with that family instead of crashing or silently changing. */
+    fun boldTypeface(family: String): Typeface {
+        BundledFonts.typeface(family)?.let { base ->
+            return try {
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
+                    Typeface.create(base, 700, false)
+                } else {
+                    Typeface.create(base, Typeface.BOLD)
+                }
+            } catch (_: Exception) {
+                base
+            }
+        }
+        return Typeface.create(family, Typeface.BOLD)
     }
 
     /**
@@ -153,35 +269,52 @@ object DialRenderer {
      * Rectangular render for responsive widgets. Analog kinds draw the square
      * watch centred (never stretched); digital and hybrid kinds lay out
      * across the full rectangle. Long side is capped at 720px.
+     * [flip] animates the Flip Clock (v3.9.3): null = the static look.
      */
-    fun renderRect(dial: Dial, widthPx: Int, heightPx: Int, time: Calendar, opts: DialSettings = DialSettings()): Bitmap =
-        renderRectInternal(dial, widthPx, heightPx, time, opts, includeHands = true)
+    fun renderRect(dial: Dial, widthPx: Int, heightPx: Int, time: Calendar, opts: DialSettings = DialSettings(), flip: DigitalDials.FlipAnim? = null): Bitmap =
+        renderRectInternal(dial, widthPx, heightPx, time, opts, includeHands = true, flip = flip)
 
     /** Rectangular face without hands (live-tick cache for wide/tall widgets). */
     fun renderRectFace(dial: Dial, widthPx: Int, heightPx: Int, time: Calendar, opts: DialSettings = DialSettings()): Bitmap =
         renderRectInternal(dial, widthPx, heightPx, time, opts, includeHands = false)
 
-    private fun renderRectInternal(dial: Dial, widthPx: Int, heightPx: Int, time: Calendar, opts: DialSettings, includeHands: Boolean): Bitmap {
+    private fun renderRectInternal(dial: Dial, widthPx: Int, heightPx: Int, time: Calendar, opts: DialSettings, includeHands: Boolean, flip: DigitalDials.FlipAnim? = null): Bitmap {
         val w = widthPx.coerceAtLeast(120)
         val h = heightPx.coerceAtLeast(120)
         val d = dial.withShape(opts.shape).let { it.copy(face = opts.faceColor ?: it.face, hands = opts.handsColor ?: it.hands, accent = opts.accentColor ?: it.accent) }
         return when (d.kind) {
             DialKind.DIGITAL_STYLE -> {
-                val style = DigitalDials.byId(d.style) ?: return renderInternal(d, min(w, h), time, opts, includeHands)
+                val style = DigitalDials.byId(d.style) ?: return renderInternal(d, min(w, h), time, opts, includeHands, flip)
+                currentFont = opts.fontFamily
                 val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                DigitalDials.drawRect(Canvas(bmp), w, h, time, opts, style)
+                DigitalDials.drawRect(Canvas(bmp), w, h, time, opts, style, flip)
+                opts.wallpaper?.let { wp ->
+                    val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    DigitalDials.drawRect(Canvas(b), w, h, time,
+                        opts.copy(wallpaper = null, faceColor = 0, solidFace = false, glassOpacity = 0f, glass = false, wallpaperMask = true, dayNightAuto = false, dayNightPreview = null, aurora = false), style, flip)
+                    compositeWallpaper(bmp, b, wp, opts.wallpaperDim) { _, _ -> true }
+                    b.recycle()
+                }
                 bmp
             }
             DialKind.HYBRID -> {
                 val style = HybridDials.byId(d.style) ?: return renderInternal(d, min(w, h), time, opts, includeHands)
+                currentFont = opts.fontFamily
                 val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 HybridDials.drawRect(Canvas(bmp), w, h, time, opts, style)
+                opts.wallpaper?.let { wp ->
+                    val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    HybridDials.drawRect(Canvas(b), w, h, time,
+                        opts.copy(wallpaper = null, faceColor = 0, solidFace = false, glassOpacity = 0f, glass = false, wallpaperMask = true, dayNightAuto = false, dayNightPreview = null, aurora = false), style)
+                    compositeWallpaper(bmp, b, wp, opts.wallpaperDim) { _, _ -> true }
+                    b.recycle()
+                }
                 bmp
             }
             else -> {
                 // Square watch, centred on a transparent rectangle.
                 val side = min(w, h)
-                val sq = renderInternal(d, side, time, opts, includeHands)
+                val sq = renderInternal(d, side, time, opts, includeHands, flip)
                 val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 Canvas(bmp).drawBitmap(sq, (w - side) / 2f, (h - side) / 2f, null)
                 bmp
@@ -189,8 +322,62 @@ object DialRenderer {
         }
     }
 
-    private fun renderInternal(dial: Dial, sizePx: Int, time: Calendar, opts: DialSettings, includeHands: Boolean): Bitmap {
+    private fun renderInternal(dial: Dial, sizePx: Int, time: Calendar, opts: DialSettings, includeHands: Boolean, flip: DigitalDials.FlipAnim? = null): Bitmap {
+        currentFont = opts.fontFamily
+        val wp = opts.wallpaper
+        if (wp != null) {
+            // Two-pass composite: A = dial as designed, B = same dial with a
+            // fully transparent face. Pixels transparent in B inside the face
+            // are face background -> show the picture there (dimmed); every
+            // other pixel keeps A, so hands/numbers/text stay exactly as drawn.
+            val a = renderInternalRaw(dial, sizePx, time, opts.copy(wallpaper = null), includeHands, flip)
+            val b = renderInternalRaw(dial, sizePx, time,
+                opts.copy(wallpaper = null, faceColor = 0, solidFace = false, glassOpacity = 0f, glass = false, wallpaperMask = true, dayNightAuto = false, dayNightPreview = null, aurora = false),
+                includeHands, flip)
+            val d = dial.withShape(opts.shape)
+            val faceR = sizePx * FACE_R_FRAC
+            val path = facePath(d, sizePx, faceR)
+            val m = android.graphics.Matrix()
+            val mid = sizePx / 2f
+            if (opts.strap) m.postScale(DialRealism.BODY_SCALE, DialRealism.BODY_SCALE, mid, mid)
+            m.postScale(d.aspect, 1f, mid, mid)
+            path.transform(m)
+            val region = android.graphics.Region()
+            region.setPath(path, android.graphics.Region(0, 0, sizePx, sizePx))
+            compositeWallpaper(a, b, wp, opts.wallpaperDim) { x, y -> region.contains(x, y) }
+            b.recycle()
+            return a
+        }
+        return renderInternalRaw(dial, sizePx, time, opts, includeHands, flip)
+    }
+
+    /** Replace face-background pixels of [a] (transparent in [b], inside
+     * [inside]) with the cropped picture, darkened by [dim]. */
+    fun compositeWallpaper(a: Bitmap, b: Bitmap, wp: Bitmap, dim: Float, inside: (Int, Int) -> Boolean) {
+        val w = a.width; val h = a.height
+        val scaled = if (wp.width == w && wp.height == h) wp
+            else Bitmap.createScaledBitmap(wp, w, h, true)
+        val pa = IntArray(w * h); a.getPixels(pa, 0, w, 0, 0, w, h)
+        val pb = IntArray(w * h); b.getPixels(pb, 0, w, 0, 0, w, h)
+        val pw = IntArray(w * h); scaled.getPixels(pw, 0, w, 0, 0, w, h)
+        val keep = 1f - dim.coerceIn(0f, 0.85f)
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                val i = row + x
+                if (Color.alpha(pb[i]) < 110 && inside(x, y)) {
+                    val c = pw[i]
+                    pa[i] = Color.rgb((Color.red(c) * keep).toInt(), (Color.green(c) * keep).toInt(), (Color.blue(c) * keep).toInt())
+                }
+            }
+        }
+        a.setPixels(pa, 0, w, 0, 0, w, h)
+        if (scaled !== wp) scaled.recycle()
+    }
+
+    private fun renderInternalRaw(dial: Dial, sizePx: Int, time: Calendar, opts: DialSettings, includeHands: Boolean, flip: DigitalDials.FlipAnim? = null): Bitmap {
         val d = dial.withShape(opts.shape).let { it.copy(face = opts.faceColor ?: it.face, hands = opts.handsColor ?: it.hands, accent = opts.accentColor ?: it.accent) }
+            .let { if (opts.wallpaperMask) it else applyDayNight(it, time, opts) }
         // The slat wall clock is not a watch: no strap, case, grain or glass
         // — it draws its own red rim, face, rings, slats and capsule window.
         if (d.kind == DialKind.SLATS) return SlatsDial.render(sizePx, time, opts, d.accent)
@@ -198,36 +385,46 @@ object DialRenderer {
         val c = Canvas(bmp)
         val mid = sizePx / 2f
         if (opts.strap) {
-            DialRealism.drawStrap(c, sizePx, DialRealism.strapColor(d), d.aspect)
+            if (!opts.wallpaperMask) DialRealism.drawStrap(c, sizePx, DialRealism.strapColor(d), d.aspect)
             c.save()
             c.scale(DialRealism.BODY_SCALE, DialRealism.BODY_SCALE, mid, mid)
         }
         c.save()
         c.scale(d.aspect, 1f, mid, mid)          // oval cases: squeeze the watch sideways
-        if (opts.shadow) drawDropShadow(c, d, sizePx)
-        drawCase(c, d, sizePx)
+        if (opts.shadow && !opts.wallpaperMask) drawDropShadow(c, d, sizePx)
+        // Mask pass: NO case — the opaque metal case disc behind the face
+        // made every face pixel opaque, so the picture never composited
+        // on any square-rendered (analog/featured) dial.
+        if (!opts.wallpaperMask) drawCase(c, d, sizePx)
         val faceR = sizePx * FACE_R_FRAC
         when (d.kind) {
             DialKind.ANALOG -> drawAnalog(c, d, sizePx, faceR, time, opts, includeHands)
             DialKind.DIGITAL -> drawDigital(c, d, sizePx, faceR, time, opts)
-            DialKind.WORD_EN -> drawWord(c, d, sizePx, faceR, time, EN_GRID, ::wordsEn)
-            DialKind.WORD_ES -> drawWord(c, d, sizePx, faceR, time, ES_GRID, ::wordsEs)
+            DialKind.WORD_EN -> drawWord(c, d, sizePx, faceR, time, EN_GRID, ::wordsEn, opts)
+            DialKind.WORD_ES -> drawWord(c, d, sizePx, faceR, time, ES_GRID, ::wordsEs, opts)
             DialKind.WIDE -> drawWide(c, d, sizePx, faceR, time, opts)
             DialKind.BIG_DIGITAL -> drawBigDigital(c, d, sizePx, faceR, time, opts)
-            DialKind.DAY -> drawDay(c, d, sizePx, faceR, time)
+            DialKind.DAY -> drawDay(c, d, sizePx, faceR, time, opts)
             DialKind.MOON -> drawMoon(c, d, sizePx, faceR, time, opts, includeHands)
             DialKind.FRENCH_OVAL -> drawFrenchOval(c, d, sizePx, faceR, time, opts, includeHands)
             DialKind.BIG_HOUR -> drawBigHour(c, d, sizePx, faceR, time, opts)
             DialKind.SEMPER -> drawSemper(c, d, sizePx, faceR, time, opts, includeHands)
-            DialKind.DUAL -> drawDual(c, d, sizePx, faceR, time)
-            DialKind.DIGITAL_STYLE -> DigitalDials.draw(c, d, sizePx, faceR, time, opts)
+            DialKind.DUAL -> drawDual(c, d, sizePx, faceR, time, opts)
+            DialKind.DIGITAL_STYLE -> DigitalDials.draw(c, d, sizePx, faceR, time, opts, flip)
             DialKind.HYBRID -> HybridDials.draw(c, d, sizePx, faceR, time, opts)
             DialKind.SLATS -> {} // handled by the early return above
             DialKind.KLOKERS -> drawKlokers(c, d, sizePx, faceR, time, opts)
+            DialKind.NOIR24 -> drawNoir24(c, d, sizePx, faceR, time, opts)
+            DialKind.CHRONO -> drawChrono(c, d, sizePx, faceR, time, opts, includeHands)
+            DialKind.PLANET -> drawPlanet(c, d, sizePx, faceR, time, opts)
+            DialKind.NOTHING -> drawNothing(c, d, sizePx, faceR, time, opts)
+            DialKind.BRAUN -> drawBraun(c, d, sizePx, faceR, time, opts)
         }
-        drawInnerShadow(c, d, sizePx, faceR)
-        DialRealism.drawGrain(c, facePath(d, sizePx, faceR), sizePx)
-        if (opts.glass) {
+        if (!opts.wallpaperMask) {
+            drawInnerShadow(c, d, sizePx, faceR)
+            DialRealism.drawGrain(c, facePath(d, sizePx, faceR), sizePx)
+        }
+        if (opts.glass && !opts.wallpaperMask) {
             drawGlass(c, d, sizePx, faceR)
             drawCaseGlass(c, d, sizePx)
         }
@@ -253,12 +450,20 @@ object DialRenderer {
                     showSecond = opts.secondHand,
                     hours24 = dial.hours24, thin = thin,
                     lume = !dial.glow && Color.luminance(dial.face) < 0.3f,
-                    glow = dial.glow
+                    glow = dial.glow, sweep = opts.sweepSecond
                 )
             }
-            DialKind.MOON -> DialRealism.drawHands(c, cx, cy, r, size, time, Color.WHITE, dial.accent, opts.secondHand)
-            DialKind.FRENCH_OVAL -> DialRealism.drawHands(c, cx, cy, r, size, time, dial.accent, dial.accent, opts.secondHand)
-            DialKind.SEMPER -> DialRealism.drawHands(c, cx, cy, r, size, time, dial.hands, dial.accent, opts.secondHand)
+            DialKind.MOON -> DialRealism.drawHands(c, cx, cy, r, size, time, dial.hands, dial.accent, opts.secondHand, sweep = opts.sweepSecond)
+            DialKind.FRENCH_OVAL -> DialRealism.drawHands(c, cx, cy, r, size, time, dial.hands, dial.accent, opts.secondHand, sweep = opts.sweepSecond)
+            DialKind.SEMPER -> DialRealism.drawHands(c, cx, cy, r, size, time, dial.hands, dial.accent, opts.secondHand, sweep = opts.sweepSecond)
+            DialKind.CHRONO -> DialRealism.drawHands(
+                c, cx, cy, r, size, time,
+                handColor = dial.hands,
+                secondColor = if (dial.accent == dial.hands) 0xFFC62828.toInt() else dial.accent,
+                showSecond = true,
+                hours24 = false, thin = false,
+                lume = luminance(dial.face) < 0.38f, glow = false, sweep = opts.sweepSecond
+            )
             else -> {}
         }
     }
@@ -275,12 +480,12 @@ object DialRenderer {
     // ---------- depth: drop shadow under the watch ----------
 
     private fun drawDropShadow(c: Canvas, dial: Dial, size: Int) {
-        val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(70, 0, 0, 0)
-            maskFilter = BlurMaskFilter(size / 45f, BlurMaskFilter.Blur.NORMAL)
+        val shadow = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(85, 0, 0, 0)
+            maskFilter = BlurMaskFilter(kotlin.math.max(size / 36f, 2f), BlurMaskFilter.Blur.NORMAL)
         }
         c.save()
-        c.translate(size * 0.015f, size * 0.02f)
+        c.translate(size * 0.012f, size * 0.024f)
         if (dial.squircle) {
             c.drawRoundRect(RectF(size * 0.06f, size * 0.06f, size * 0.94f, size * 0.94f), size * 0.10f, size * 0.10f, shadow)
         } else {
@@ -310,55 +515,55 @@ object DialRenderer {
         val cy = size / 2f
         c.save()
         c.clipPath(facePath(dial, size, faceR))
-        val grad = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val grad = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             shader = RadialGradient(
                 cx, cy, faceR,
-                intArrayOf(Color.argb(0, 0, 0, 0), Color.argb(0, 0, 0, 0), Color.argb(70, 0, 0, 0)),
-                floatArrayOf(0f, 0.82f, 1f), Shader.TileMode.CLAMP
+                intArrayOf(Color.argb(0, 0, 0, 0), Color.argb(0, 0, 0, 0), Color.argb(92, 0, 0, 0)),
+                floatArrayOf(0f, 0.84f, 1f), Shader.TileMode.CLAMP
             )
         }
         c.drawRect(0f, 0f, size.toFloat(), size.toFloat(), grad)
         c.restore()
     }
 
-    // ---------- glass: crystal dome light + streak + rim ----------
+    // ---------- sapphire crystal: AR dome + subtle edge glint ----------
 
     private fun drawGlass(c: Canvas, dial: Dial, size: Int, faceR: Float) {
         val cx = size / 2f
         val cy = size / 2f
         c.save()
         c.clipPath(facePath(dial, size, faceR))
-        // Soft dome light, top-left
-        val dome = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        // Subtle sapphire AR dome highlight, top-left
+        val dome = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             shader = RadialGradient(
-                size * 0.32f, size * 0.24f, size * 0.62f,
-                intArrayOf(Color.argb(46, 255, 255, 255), Color.argb(0, 255, 255, 255)),
+                size * 0.30f, size * 0.22f, size * 0.58f,
+                intArrayOf(Color.argb(32, 240, 248, 255), Color.argb(0, 240, 248, 255)),
                 floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
             )
         }
         c.drawRect(0f, 0f, size.toFloat(), size.toFloat(), dome)
-        // Diagonal crystal streak
+        // Delicate diagonal crystal sheen (kept subtle so dark dials stay rich)
         c.save()
-        c.rotate(-28f, cx, cy)
-        val streak = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        c.rotate(-30f, cx, cy)
+        val streak = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             shader = LinearGradient(
-                0f, size * 0.18f, 0f, size * 0.52f,
-                intArrayOf(Color.argb(0, 255, 255, 255), Color.argb(64, 255, 255, 255), Color.argb(0, 255, 255, 255)),
+                0f, size * 0.16f, 0f, size * 0.44f,
+                intArrayOf(Color.argb(0, 255, 255, 255), Color.argb(28, 255, 255, 255), Color.argb(0, 255, 255, 255)),
                 floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
             )
         }
-        c.drawRect(-size * 0.2f, size * 0.18f, size * 1.2f, size * 0.52f, streak)
+        c.drawRect(-size * 0.2f, size * 0.16f, size * 1.2f, size * 0.44f, streak)
         c.restore()
-        // Bright rim light, top-left inside edge (round faces only)
+        // Crisp sapphire bevel catchlight inside top-left rim
         if (!dial.squircle && dial.kind != DialKind.DIGITAL) {
-            val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(90, 255, 255, 255)
+            val rim = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(95, 255, 255, 255)
                 style = Paint.Style.STROKE
-                strokeWidth = size / 220f
+                strokeWidth = kotlin.math.max(size / 240f, 1f)
                 strokeCap = Paint.Cap.ROUND
             }
-            val arcRect = RectF(cx - faceR * 0.94f, cy - faceR * 0.94f, cx + faceR * 0.94f, cy + faceR * 0.94f)
-            c.drawArc(arcRect, 200f, 90f, false, rim)
+            val arcRect = RectF(cx - faceR * 0.945f, cy - faceR * 0.945f, cx + faceR * 0.945f, cy + faceR * 0.945f)
+            c.drawArc(arcRect, 204f, 82f, false, rim)
         }
         c.restore()
     }
@@ -407,7 +612,7 @@ object DialRenderer {
         c.drawRect(rect, topGlow)
         // Thin bright rim just inside the panel edge.
         val rimW = maxOf(rect.height() * 0.008f, 1.5f)
-        val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val rim = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = Color.argb(70, 255, 255, 255)
             style = Paint.Style.STROKE
             strokeWidth = rimW
@@ -436,7 +641,7 @@ object DialRenderer {
         // Diagonal sheen across the whole watch
         c.save()
         c.rotate(-28f, cx, cy)
-        val sheen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val sheen = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             shader = LinearGradient(
                 0f, size * 0.10f, 0f, size * 0.42f,
                 intArrayOf(Color.argb(0, 255, 255, 255), Color.argb(26, 255, 255, 255), Color.argb(0, 255, 255, 255)),
@@ -446,7 +651,7 @@ object DialRenderer {
         c.drawRect(-size * 0.2f, size * 0.10f, size * 1.2f, size * 0.42f, sheen)
         c.restore()
         // Top-left dome light over the case
-        val dome = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val dome = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             shader = RadialGradient(
                 size * 0.30f, size * 0.22f, size * 0.55f,
                 intArrayOf(Color.argb(28, 255, 255, 255), Color.argb(0, 255, 255, 255)),
@@ -457,44 +662,49 @@ object DialRenderer {
         c.restore()
     }
 
-    // ---------- watch body: case, lugs, crown, shine ----------
+    // ---------- watch body: chamfered metal case, brushed bezel, fluted crown ----------
 
     private fun drawCase(c: Canvas, dial: Dial, size: Int) {
         val cx = size / 2f
         val cy = size / 2f
         val caseR = size * CASE_R_FRAC
-        val gold = dial.kind == DialKind.DIGITAL || dial.kind == DialKind.DUAL
+        val gold = dial.kind == DialKind.DIGITAL || dial.kind == DialKind.DUAL || dial.kind == DialKind.PLANET
         val orange = dial.kind == DialKind.BIG_HOUR
         val dark = dial.kind == DialKind.WORD_EN || dial.kind == DialKind.WORD_ES ||
             dial.kind == DialKind.WIDE || dial.kind == DialKind.BIG_DIGITAL || dial.kind == DialKind.DAY ||
-            dial.kind == DialKind.DIGITAL_STYLE || dial.kind == DialKind.HYBRID
+            dial.kind == DialKind.DIGITAL_STYLE || dial.kind == DialKind.HYBRID || dial.kind == DialKind.NOIR24
         val colors = when {
-            gold -> intArrayOf(0xFFFFE9A8.toInt(), 0xFFB8860B.toInt(), 0xFFF5D76E.toInt(), 0xFF8A6D1B.toInt())
-            orange -> intArrayOf(0xFFFFCC80.toInt(), 0xFFF57C00.toInt(), 0xFFFFB74D.toInt(), 0xFFE65100.toInt())
-            dark -> intArrayOf(0xFF3A3A3E.toInt(), 0xFF111114.toInt(), 0xFF2A2A2E.toInt(), 0xFF000000.toInt())
-            else -> intArrayOf(0xFFF2F2F2.toInt(), 0xFF9A9A9A.toInt(), 0xFFE8E8E8.toInt(), 0xFF6E6E6E.toInt())
+            gold -> intArrayOf(0xFFFFF0B8.toInt(), 0xFFD4AF37.toInt(), 0xFF8C6B14.toInt(), 0xFFF3D56E.toInt(), 0xFF7A5D12.toInt())
+            orange -> intArrayOf(0xFFFFD188.toInt(), 0xFFF57C00.toInt(), 0xFFB84500.toInt(), 0xFFFFB04C.toInt(), 0xFFCC4D00.toInt())
+            dark -> intArrayOf(0xFF474A52.toInt(), 0xFF1F2127.toInt(), 0xFF0A0B0E.toInt(), 0xFF2D3038.toInt(), 0xFF0E0F13.toInt())
+            else -> intArrayOf(0xFFF7F8FA.toInt(), 0xFFB8BDC4.toInt(), 0xFF6B7078.toInt(), 0xFFE6E8EC.toInt(), 0xFF5D6169.toInt())
         }
-        val metal = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                0f, 0f, size.toFloat(), size.toFloat(), colors,
-                floatArrayOf(0f, 0.45f, 0.7f, 1f), Shader.TileMode.CLAMP
-            )
+        val stops = floatArrayOf(0f, 0.25f, 0.52f, 0.78f, 1f)
+        val metal = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = if (dial.squircle) {
+                LinearGradient(0f, 0f, size.toFloat(), size.toFloat(), colors, stops, Shader.TileMode.CLAMP)
+            } else {
+                android.graphics.SweepGradient(
+                    cx, cy,
+                    intArrayOf(colors[1], colors[2], colors[4], colors[3], colors[0], colors[1]),
+                    floatArrayOf(0f, 0.20f, 0.42f, 0.65f, 0.84f, 1f)
+                )
+            }
         }
-        val brushLight = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(14, 255, 255, 255)
+        val brushLight = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(18, 255, 255, 255)
             style = Paint.Style.STROKE
-            strokeWidth = size / 700f
+            strokeWidth = kotlin.math.max(size / 700f, 0.6f)
         }
-        val brushDark = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(12, 0, 0, 0)
+        val brushDark = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(16, 0, 0, 0)
             style = Paint.Style.STROKE
-            strokeWidth = size / 700f
+            strokeWidth = kotlin.math.max(size / 700f, 0.6f)
         }
         val faceR = size * FACE_R_FRAC
         if (dial.squircle) {
             val caseRect = RectF(size * 0.06f, size * 0.06f, size * 0.94f, size * 0.94f)
             c.drawRoundRect(caseRect, size * 0.10f, size * 0.10f, metal)
-            // Brushed metal: fine concentric lines over the bezel
             var binset = size * 0.06f
             var bi = 0
             while (binset < size * 0.095f) {
@@ -503,58 +713,106 @@ object DialRenderer {
                 binset += size / 160f
                 bi++
             }
-            // Shine: thin light edge top-left
-            val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(110, 255, 255, 255)
+            val edge = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(115, 255, 255, 255)
                 style = Paint.Style.STROKE
-                strokeWidth = size / 220f
+                strokeWidth = kotlin.math.max(size / 220f, 1f)
             }
-            val edgeRect = RectF(size * 0.075f, size * 0.075f, size * 0.925f, size * 0.925f)
-            c.drawRoundRect(edgeRect, size * 0.085f, size * 0.085f, edge)
+            val edgeRect = RectF(size * 0.072f, size * 0.072f, size * 0.928f, size * 0.928f)
+            c.drawRoundRect(edgeRect, size * 0.088f, size * 0.088f, edge)
         } else {
             c.drawCircle(cx, cy, caseR, metal)
-            // Brushed metal: fine concentric circles over the bezel ring
-            var rr = faceR + size / 300f
+            // Outer polished chamfer outline
+            c.drawCircle(cx, cy, caseR - size / 500f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(95, 0, 0, 0)
+                style = Paint.Style.STROKE
+                strokeWidth = kotlin.math.max(size / 360f, 0.9f)
+            })
+            var rr = faceR + size / 320f
             var bi = 0
             while (rr < caseR) {
                 c.drawCircle(cx, cy, rr, if (bi % 2 == 0) brushLight else brushDark)
-                rr += size / 240f
+                rr += kotlin.math.max(size / 260f, 1f)
                 bi++
             }
-            // Polished shine arc, top-left
-            val shine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(120, 255, 255, 255)
+            // Polished chamfer catchlight arc, top-left
+            val shine = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(145, 255, 255, 255)
                 style = Paint.Style.STROKE
-                strokeWidth = size / 130f
+                strokeWidth = kotlin.math.max(size / 140f, 1.2f)
                 strokeCap = Paint.Cap.ROUND
             }
-            val arcRect = RectF(cx - caseR * 0.96f, cy - caseR * 0.96f, cx + caseR * 0.96f, cy + caseR * 0.96f)
+            val arcRect = RectF(cx - caseR * 0.962f, cy - caseR * 0.962f, cx + caseR * 0.962f, cy + caseR * 0.962f)
             c.drawArc(arcRect, 195f, 110f, false, shine)
-            // Inner bezel ring
-            val bezel = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(90, 0, 0, 0)
+            // Recessed rehaut step into dial
+            val bezel = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(135, 0, 0, 0)
                 style = Paint.Style.STROKE
-                strokeWidth = size / 300f
+                strokeWidth = kotlin.math.max(size / 240f, 1.1f)
             }
             c.drawCircle(cx, cy, faceR + size / 220f, bezel)
         }
-        // Crown on the right
-        val crown = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (gold) 0xFFB8860B.toInt() else 0xFF777777.toInt()
+
+        // Fluted / knurled crown on the right (at 3 o'clock)
+        val cLeft = size * (if (dial.squircle) 0.94f else 0.935f)
+        val cRight = size * 0.985f
+        val cHalfH = size * 0.036f
+        val crownRect = RectF(cLeft, cy - cHalfH, cRight, cy + cHalfH)
+        val cTop = if (gold) 0xFFFFE599.toInt() else if (dark) 0xFF565A64.toInt() else 0xFFE8EAEE.toInt()
+        val cMid = if (gold) 0xFFC59B27.toInt() else if (dark) 0xFF282B32.toInt() else 0xFF9AA0A8.toInt()
+        val cBot = if (gold) 0xFF70530E.toInt() else if (dark) 0xFF101115.toInt() else 0xFF50545C.toInt()
+        c.drawRoundRect(crownRect, size * 0.011f, size * 0.011f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = LinearGradient(cLeft, crownRect.top, cLeft, crownRect.bottom, intArrayOf(cTop, cMid, cBot), floatArrayOf(0f, 0.48f, 1f), Shader.TileMode.CLAMP)
+        })
+        // Knurling ridges on the crown
+        val knurl = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(110, 0, 0, 0)
+            strokeWidth = kotlin.math.max(size / 420f, 0.8f)
         }
-        c.drawRoundRect(
-            RectF(size * 0.94f, cy - size * 0.028f, size * 0.98f, cy + size * 0.028f),
-            size * 0.012f, size * 0.012f, crown
-        )
+        for (k in -2..2) {
+            val ky = cy + k * (cHalfH * 0.34f)
+            c.drawLine(cLeft + size * 0.006f, ky, cRight - size * 0.006f, ky, knurl)
+        }
     }
 
     // ---------- shared helpers ----------
 
+    private fun shadeColor(color: Int, f: Float): Int = Color.argb(
+        Color.alpha(color),
+        (Color.red(color) * f).toInt().coerceIn(0, 255),
+        (Color.green(color) * f).toInt().coerceIn(0, 255),
+        (Color.blue(color) * f).toInt().coerceIn(0, 255)
+    )
+
+    private fun lightenColor(color: Int, f: Float): Int = Color.argb(
+        Color.alpha(color),
+        (Color.red(color) + (255 - Color.red(color)) * f).toInt().coerceIn(0, 255),
+        (Color.green(color) + (255 - Color.green(color)) * f).toInt().coerceIn(0, 255),
+        (Color.blue(color) + (255 - Color.blue(color)) * f).toInt().coerceIn(0, 255)
+    )
+
+    /** Paints a subtle radial dial finish (sunburst sheen on dark/colored dials, warm enamel on light dials).
+     * v3.16: [alpha] fades the face itself (the Studio's Background
+     * opacity) — hands, ticks and case stay opaque on top of it. */
+    private fun dialSurfacePaint(cx: Float, cy: Float, r: Float, faceColor: Int, alpha: Float = 1f): Paint {
+        val lum = luminance(faceColor)
+        val centerCol = if (lum < 0.25f) lightenColor(faceColor, 0.08f) else lightenColor(faceColor, 0.25f)
+        val edgeCol = if (lum < 0.25f) shadeColor(faceColor, 0.72f) else shadeColor(faceColor, 0.93f)
+        return Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = RadialGradient(
+                cx - r * 0.22f, cy - r * 0.24f, r * 1.32f,
+                intArrayOf(centerCol, faceColor, edgeCol),
+                floatArrayOf(0f, 0.58f, 1f), Shader.TileMode.CLAMP
+            )
+            this.alpha = (255f * alpha.coerceIn(0f, 1f)).toInt()
+        }
+    }
+
     private fun paint(color: Int, size: Float = 0f, bold: Boolean = false): Paint =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             this.color = color
             if (size > 0f) textSize = size
-            typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            typeface = currentFont?.let { if (bold) boldTypeface(it) else weightedTypeface(it, 0.45f, false) } ?: if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             textAlign = Paint.Align.CENTER
         }
 
@@ -582,7 +840,7 @@ object DialRenderer {
 
     private fun drawHand(c: Canvas, cx: Float, cy: Float, angleDeg: Double, len: Float, width: Float, color: Int, glow: Boolean = false, size: Int = 0) {
         val (x, y) = point(cx, cy, len, angleDeg)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             this.color = color
             strokeWidth = width
             strokeCap = Paint.Cap.ROUND
@@ -603,8 +861,9 @@ object DialRenderer {
      * turns so the current hour sits under the fixed orange marker at 12,
      * a 00/05/10…/55 minute scale on a second disc that turns the same
      * way, an inner SECOND ring with fine ticks and a vertical SECOND
-     * label, an orange centre disc, and an orange cross on the second
-     * ring that turns with the seconds. No hands, no date window — the
+     * label, an orange centre disc, and an orange straight line on the
+     * second ring that turns with the seconds (v3.11: the crossed
+     * lines — the X — are gone, the second is one straight line). No hands, no date window — the
      * discs ARE the time. The numerals are printed on the discs, so each
      * one is drawn rotated tangentially, exactly like the photo.
      *
@@ -618,11 +877,16 @@ object DialRenderer {
         val cx = size / 2f
         val cy = size / 2f
         val orange = 0xFFE8590C.toInt()
+        val isDark = luminance(dial.face) < 0.38f
+        val ink = dial.hands
+        val inkRgb = Color.argb(165, Color.red(ink), Color.green(ink), Color.blue(ink))
+        val ringColor = if (isDark) Color.argb(95, 255, 255, 255) else Color.argb(75, 0, 0, 0)
+        val stepShadow = if (isDark) Color.argb(110, 0, 0, 0) else Color.argb(38, 0, 0, 0)
 
-        // Face
-        c.drawCircle(cx, cy, r, paint(dial.face))
-        val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(60, 0, 0, 0)
+        // Porcelain / matte-lacquer face with subtle dish gradient
+        c.drawCircle(cx, cy, r, dialSurfacePaint(cx, cy, r, dial.face, 1f))
+        val rim = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = ringColor
             style = Paint.Style.STROKE
             strokeWidth = size / 200f
         }
@@ -630,14 +894,22 @@ object DialRenderer {
 
         val minute = time.get(Calendar.MINUTE)
         val second = time.get(Calendar.SECOND)
+        val secF = if (opts.sweepSecond && opts.secondHand) second + time.get(Calendar.MILLISECOND) / 1000f else second.toFloat()
         val hourAngle = ((time.get(Calendar.HOUR) % 12) + minute / 60f) * 30f
-        val minuteAngle = (minute + second / 60f) * 6f
+        val minuteAngle = if (opts.secondHand) (minute + secF / 60f) * 6f else minute * 6f
 
         c.save()
         c.clipPath(Path().apply { addCircle(cx, cy, r, Path.Direction.CW) })
 
-        // Hour disc: black Arabic numerals, each rotated with the disc.
-        val hourPaint = paint(dial.hands, r * 0.16f, bold = true)
+        // Subtle recessed step between the rotating hour disc and minute disc
+        c.drawCircle(cx, cy, r * 0.685f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = stepShadow
+            style = Paint.Style.STROKE
+            strokeWidth = kotlin.math.max(size / 220f, 1f)
+        })
+
+        // Hour disc: Arabic numerals, each rotated tangentially.
+        val hourPaint = paint(ink, r * 0.16f, bold = true)
         c.save()
         c.rotate(-hourAngle, cx, cy)
         for (i in 0 until 12) {
@@ -649,14 +921,13 @@ object DialRenderer {
         }
         c.restore()
 
-        // Minute disc: ticks + a number every 5 minutes (00 05 10 … 55),
-        // rotating so the current minute is at the top — like the original.
-        val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(160, 0, 0, 0)
-            strokeWidth = size / 240f
+        // Minute disc: precision ticks + 00..55 labels.
+        val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = inkRgb
+            strokeWidth = kotlin.math.max(size / 240f, 1f)
             strokeCap = Paint.Cap.ROUND
         }
-        val minPaint = paint(dial.hands, r * 0.072f)
+        val minPaint = paint(ink, r * 0.072f, bold = true)
         c.save()
         c.rotate(-minuteAngle, cx, cy)
         for (m in 0 until 60) {
@@ -673,18 +944,17 @@ object DialRenderer {
         }
         c.restore()
 
-        // Inner SECOND ring: fine ticks between two thin rings, SECOND
-        // written vertically on the left, orange cross turning with the seconds.
-        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(90, 0, 0, 0)
+        // Inner SECOND ring
+        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = ringColor
             style = Paint.Style.STROKE
-            strokeWidth = size / 300f
+            strokeWidth = kotlin.math.max(size / 300f, 0.9f)
         }
         c.drawCircle(cx, cy, r * 0.38f, ringPaint)
         c.drawCircle(cx, cy, r * 0.30f, ringPaint)
-        val secTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(130, 0, 0, 0)
-            strokeWidth = size / 320f
+        val secTickPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(135, Color.red(ink), Color.green(ink), Color.blue(ink))
+            strokeWidth = kotlin.math.max(size / 320f, 0.8f)
             strokeCap = Paint.Cap.ROUND
         }
         for (s in 0 until 60) {
@@ -693,64 +963,909 @@ object DialRenderer {
             val (x2, y2) = point(cx, cy, r * 0.38f, s * 6.0)
             c.drawLine(x1, y1, x2, y2, secTickPaint)
         }
-        val secondPaint = paint(Color.argb(170, 0, 0, 0), r * 0.045f, bold = true)
+        val secondPaint = paint(inkRgb, r * 0.045f, bold = true)
         c.save()
         c.rotate(-90f, cx - r * 0.27f, cy)
         drawRaisedText(c, "SECOND", cx - r * 0.27f, cy + secondPaint.textSize * 0.35f, secondPaint, size, false)
         c.restore()
         if (opts.secondHand) {
-            val secPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            // v3.11: one straight radial line across the SECOND ring,
+            // ending in a pointed arrow tip at the current second.
+            // The crossed lines (X) are gone — he asked for a
+            // straight line with a point.
+            val secPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
                 color = orange
-                strokeWidth = size / 160f
+                strokeWidth = kotlin.math.max(size / 155f, 1.3f)
                 strokeCap = Paint.Cap.ROUND
             }
-            val (sx, sy) = point(cx, cy, r * 0.38f, second * 6.0)
-            val arm = size / 55f
-            c.drawLine(sx - arm, sy, sx + arm, sy, secPaint)
-            c.drawLine(sx, sy - arm, sx, sy + arm, secPaint)
+            val (x1, y1) = point(cx, cy, r * 0.30f, secF * 6.0)
+            val (x2, y2) = point(cx, cy, r * 0.40f, secF * 6.0)
+            c.drawLine(x1, y1, x2, y2, secPaint)
+            val (tx, ty) = point(cx, cy, r * 0.42f, secF * 6.0)
+            val (bx1, by1) = point(cx, cy, r * 0.35f, secF * 6.0 - 3f)
+            val (bx2, by2) = point(cx, cy, r * 0.35f, secF * 6.0 + 3f)
+            c.drawPath(Path().apply {
+                moveTo(tx, ty)
+                lineTo(bx1, by1)
+                lineTo(bx2, by2)
+                close()
+            }, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = orange
+                style = Paint.Style.FILL
+            })
         }
 
-        // Brand + Swiss Made (gated on the brand setting, like the other dials).
         if (opts.brand) {
-            val brandPaint = paint(dial.hands, r * 0.095f, bold = true)
+            val brandPaint = paint(ink, r * 0.095f, bold = true)
             drawRaisedText(c, "klokers", cx, cy - r * 0.26f + brandPaint.textSize * 0.35f, brandPaint, size, false)
-            // Left, just above centre: clear of the passing hour numerals
-            // (their glyphs span cy ± 0.08r) and of the minute ticks.
-            val smallPaint = paint(Color.argb(200, 0, 0, 0), r * 0.048f)
+            val smallPaint = paint(Color.argb(200, Color.red(ink), Color.green(ink), Color.blue(ink)), r * 0.048f)
             drawRaisedText(c, "SWISS MADE", cx - r * 0.70f, cy - r * 0.14f + smallPaint.textSize * 0.35f, smallPaint, size, false)
-            // Orange "30°/HOUR" on the right, reading bottom to top, with
-            // the small orange triangle marker above it at 3 o'clock.
             val sidePaint = paint(orange, r * 0.05f, bold = true)
             c.save()
             c.rotate(-90f, cx + r * 0.70f, cy + r * 0.20f)
             drawRaisedText(c, "30°/HOUR", cx + r * 0.70f, cy + r * 0.20f + sidePaint.textSize * 0.35f, sidePaint, size, false)
             c.restore()
-            val triPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = orange }
+            val triPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = orange }
             val tri = Path().apply {
-                moveTo(cx + r * 0.745f, cy - r * 0.025f)
-                lineTo(cx + r * 0.745f, cy + r * 0.025f)
-                lineTo(cx + r * 0.695f, cy)
+                moveTo(cx + r * 0.82f, cy - r * 0.025f)
+                lineTo(cx + r * 0.82f, cy + r * 0.025f)
+                lineTo(cx + r * 0.77f, cy)
                 close()
             }
             c.drawPath(tri, triPaint)
         }
 
-        // Fixed orange marker at 12 — the reference the discs turn under.
-        val markPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        // Fixed orange marker at 12
+        val markPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = orange
-            strokeWidth = size / 120f
+            strokeWidth = kotlin.math.max(size / 100f, 1.8f)
             strokeCap = Paint.Cap.ROUND
         }
-        c.drawLine(cx, cy - r * 0.99f, cx, cy - r * 0.90f, markPaint)
+        c.drawLine(cx, cy - r * 0.99f, cx, cy - r * 0.72f, markPaint)
 
-        // Orange centre disc, flat matte like the original, with a thin ring.
-        val discRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        // Matte orange centre disc with recessed ring
+        val discRing = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = orange
             style = Paint.Style.STROKE
-            strokeWidth = size / 160f
+            strokeWidth = kotlin.math.max(size / 155f, 1.3f)
         }
         c.drawCircle(cx, cy, r * 0.175f, discRing)
-        c.drawCircle(cx, cy, r * 0.145f, paint(orange))
+        c.drawCircle(cx, cy, r * 0.145f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = RadialGradient(
+                cx - r * 0.04f, cy - r * 0.04f, r * 0.20f,
+                intArrayOf(lightenColor(orange, 0.12f), orange, shadeColor(orange, 0.84f)),
+                floatArrayOf(0f, 0.6f, 1f), Shader.TileMode.CLAMP
+            )
+        })
+
+        c.restore()
+    }
+
+    // ---------- dot-matrix digits (Nothing dial) ----------
+
+    /** 5x7 dot font, rows top to bottom, '1' = a dot. */
+    private val DOT_DIGITS: Array<Array<String>> = arrayOf(
+        arrayOf("01110", "10001", "10011", "10101", "11001", "10001", "01110"), // 0
+        arrayOf("00100", "01100", "00100", "00100", "00100", "00100", "01110"), // 1
+        arrayOf("01110", "10001", "00001", "00110", "01000", "10000", "11111"), // 2
+        arrayOf("11111", "00010", "00100", "00010", "00001", "10001", "01110"), // 3
+        arrayOf("00010", "00110", "01010", "10010", "11111", "00010", "00010"), // 4
+        arrayOf("11111", "10000", "11110", "00001", "00001", "10001", "01110"), // 5
+        arrayOf("00110", "01000", "10000", "11110", "10001", "10001", "01110"), // 6
+        arrayOf("11111", "00001", "00010", "00100", "01000", "01000", "01000"), // 7
+        arrayOf("01110", "10001", "10001", "01110", "10001", "10001", "01110"), // 8
+        arrayOf("01110", "10001", "10001", "01111", "00001", "00010", "01100")  // 9
+    )
+
+    private val MONTHS_SHORT = arrayOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    private val DAYS_SHORT = arrayOf("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT")
+
+    /** One dot-matrix digit. (x, y) = top-left of the 5x7 cell, pitch = dot spacing. */
+    private fun drawDotDigit(c: Canvas, digit: Int, x: Float, y: Float, pitch: Float, color: Int) {
+        if (digit !in 0..9) return
+        val dotR = pitch * 0.32f
+        val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { this.color = color }
+        val rows = DOT_DIGITS[digit]
+        for (row in 0 until 7) {
+            for (col in 0 until 5) {
+                if (rows[row][col] == '1') {
+                    c.drawCircle(x + col * pitch, y + row * pitch, dotR, p)
+                }
+            }
+        }
+    }
+
+    /** Dot-matrix digits (anything else is skipped). Returns the width drawn. */
+    private fun drawDotText(c: Canvas, text: String, x: Float, y: Float, pitch: Float, color: Int): Float {
+        var cx = x
+        for (ch in text) {
+            if (ch in '0'..'9') {
+                drawDotDigit(c, ch - '0', cx, y, pitch, color)
+                cx += 6 * pitch
+            } else if (ch == ' ') {
+                cx += 6 * pitch
+            }
+        }
+        return cx - x
+    }
+
+    /** A ring gauge: grey track + coloured progress arc (270° sweep, gap at top-right). */
+    private fun drawGaugeArc(c: Canvas, x: Float, y: Float, rad: Float, frac: Float, color: Int, width: Float) {
+        val rect = RectF(x - rad, y - rad, x + rad, y + rad)
+        val track = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            this.color = Color.argb(70, 255, 255, 255)
+            style = Paint.Style.STROKE
+            strokeWidth = width
+            strokeCap = Paint.Cap.ROUND
+        }
+        c.drawArc(rect, 135f, 270f, false, track)
+        val prog = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            this.color = color
+            style = Paint.Style.STROKE
+            strokeWidth = width
+            strokeCap = Paint.Cap.ROUND
+        }
+        c.drawArc(rect, 135f, 270f * frac.coerceIn(0f, 1f), false, prog)
+    }
+
+    /**
+     * Nothing (v3.11, "Featured"): six round black dot-matrix faces from
+     * his photo, picked by opts.nothingFace (0..5) — the widget swipes
+     * between them, the app preview swipes too. The orange is a fixed
+     * constant, like the Klokers orange: it is the watch's identity.
+     * Every number is real — time, date, temperature from the weather
+     * line, battery %. The photo's KCAL/STEPS rings have no data source
+     * in the app, so they show the battery instead, labelled BATTERY —
+     * no fake numbers.
+     */
+    private fun drawNothing(c: Canvas, dial: Dial, size: Int, r: Float, time: Calendar, opts: DialSettings = DialSettings()) {
+        val cx = size / 2f
+        val cy = size / 2f
+        val orange = 0xFFFF3D00.toInt()
+        val white = 0xFFFFFFFF.toInt()
+        val grey = 0xFF9E9E9E.toInt()
+        val lightBlue = 0xFF7FB3D5.toInt()
+
+        c.drawCircle(cx, cy, r, dialSurfacePaint(cx, cy, r, dial.face, 1f))
+        c.save()
+        c.clipPath(Path().apply { addCircle(cx, cy, r, Path.Direction.CW) })
+
+        val hour24 = opts.hour24
+        val hour = if (hour24) time.get(Calendar.HOUR_OF_DAY) else {
+            val h = time.get(Calendar.HOUR)
+            if (h == 0) 12 else h
+        }
+        val minute = time.get(Calendar.MINUTE)
+        val second = time.get(Calendar.SECOND)
+        val hourStr = "%02d".format(hour)
+        val minStr = "%02d".format(minute)
+        val secStr = "%02d".format(second)
+        val tempC: Int? = opts.weatherLine?.let { Regex("(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }
+        val battery = opts.batteryPct
+        val month = MONTHS_SHORT[time.get(Calendar.MONTH)]
+        val day = time.get(Calendar.DAY_OF_MONTH)
+        val dow = DAYS_SHORT[time.get(Calendar.DAY_OF_WEEK) - 1]
+        val face = opts.nothingFace.coerceIn(0, 5)
+
+        when (face) {
+            0 -> {
+                // Striped bands + dot-matrix time in the black centre band.
+                // Three grey bands above and below the black band, darker
+                // toward the centre, like the photo.
+                val bandPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+                val bandH = (r - r * 0.22f) / 3f
+                val topGreys = intArrayOf(0xFF8A8A8A.toInt(), 0xFF6E6E6E.toInt(), 0xFF4A4A4A.toInt())
+                for (i in 0 until 3) {
+                    bandPaint.color = topGreys[i]
+                    val top = cy - r + i * bandH
+                    c.drawRect(cx - r, top, cx + r, top + bandH, bandPaint)
+                    bandPaint.color = topGreys[2 - i]
+                    val bTop = cy + r * 0.22f + i * bandH
+                    c.drawRect(cx - r, bTop, cx + r, bTop + bandH, bandPaint)
+                }
+                bandPaint.color = 0xFF000000.toInt()
+                c.drawRect(cx - r, cy - r * 0.22f, cx + r, cy + r * 0.22f, bandPaint)
+                val p = r * 0.045f
+                val timeW = 28 * p
+                val x0 = cx - timeW / 2f
+                val y0 = cy - 3.5f * p
+                drawDotText(c, hourStr, x0, y0, p, orange)
+                drawDotText(c, minStr, x0 + 16 * p, y0, p, white)
+                drawDotText(c, secStr, x0 + timeW + 0.06f * r, y0 + 2 * p, p * 0.55f, white)
+            }
+            1 -> {
+                // Big dot-matrix time + temp arc (top-left) + battery arc (bottom-left).
+                val p = r * 0.055f
+                val timeW = 28 * p
+                val x0 = cx - timeW / 2f
+                val y0 = cy - 3.5f * p
+                drawDotText(c, hourStr, x0, y0, p, orange)
+                drawDotText(c, minStr, x0 + 16 * p, y0, p, white)
+                val arcR = r * 0.19f
+                val arcW = kotlin.math.max(size / 130f, 2f)
+                drawGaugeArc(c, cx - r * 0.55f, cy - r * 0.45f, arcR, (tempC ?: 0) / 40f, lightBlue, arcW)
+                drawGaugeArc(c, cx - r * 0.55f, cy + r * 0.45f, arcR, (battery ?: 0) / 100f, orange, arcW)
+                val numPaint = paint(white, r * 0.085f, bold = true)
+                val labPaint = paint(grey, r * 0.045f)
+                val tempTxt = tempC?.toString() ?: "--"
+                drawRaisedText(c, tempTxt, cx - r * 0.55f, cy - r * 0.45f + numPaint.textSize * 0.35f, numPaint, size, false)
+                drawRaisedText(c, "°C", cx - r * 0.55f, cy - r * 0.45f + r * 0.14f, labPaint, size, false)
+                val batTxt = battery?.toString() ?: "--"
+                drawRaisedText(c, batTxt, cx - r * 0.55f, cy + r * 0.45f + numPaint.textSize * 0.35f, numPaint, size, false)
+                drawRaisedText(c, "BATTERY", cx - r * 0.55f, cy + r * 0.45f + r * 0.14f, labPaint, size, false)
+            }
+            2 -> {
+                // Date on top, big hour, small minute, three overlapping circles on the right.
+                val datePaint = paint(white, r * 0.085f)
+                drawRaisedText(c, "$month $day", cx - r * 0.10f, cy - r * 0.62f + datePaint.textSize * 0.35f, datePaint, size, false)
+                val hourPaint = paint(white, r * 0.42f, bold = true)
+                drawRaisedText(c, hour.toString(), cx - r * 0.30f, cy + r * 0.05f + hourPaint.textSize * 0.35f, hourPaint, size, false)
+                val minPaint = paint(grey, r * 0.16f, bold = true)
+                drawRaisedText(c, minStr, cx - r * 0.30f, cy + r * 0.45f + minPaint.textSize * 0.35f, minPaint, size, false)
+                c.drawCircle(cx + r * 0.52f, cy - r * 0.42f, r * 0.22f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = orange })
+                c.drawCircle(cx + r * 0.55f, cy + r * 0.05f, r * 0.24f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = white })
+                c.drawCircle(cx + r * 0.50f, cy + r * 0.48f, r * 0.18f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = 0xFF6E6E6E.toInt() })
+            }
+            3 -> {
+                // Two white circles (mini analog + date) and an orange figure-8 with battery.
+                val whitePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = white }
+                c.drawCircle(cx - r * 0.48f, cy - r * 0.38f, r * 0.24f, whitePaint)
+                c.drawCircle(cx - r * 0.48f, cy + r * 0.38f, r * 0.24f, whitePaint)
+                // Mini analog: 4 ticks + hour/minute hands.
+                val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                    color = 0xFF111111.toInt()
+                    strokeWidth = kotlin.math.max(size / 300f, 1f)
+                    strokeCap = Paint.Cap.ROUND
+                }
+                for (a in 0 until 4) {
+                    val (x1, y1) = point(cx - r * 0.48f, cy - r * 0.38f, r * 0.20f, a * 90.0)
+                    val (x2, y2) = point(cx - r * 0.48f, cy - r * 0.38f, r * 0.23f, a * 90.0)
+                    c.drawLine(x1, y1, x2, y2, tickPaint)
+                }
+                val hourAngle = ((time.get(Calendar.HOUR) % 12) + minute / 60f) * 30f
+                val minAngle = minute * 6f
+                drawHand(c, cx - r * 0.48f, cy - r * 0.38f, hourAngle.toDouble(), r * 0.12f, kotlin.math.max(size / 220f, 1.5f), 0xFF111111.toInt())
+                drawHand(c, cx - r * 0.48f, cy - r * 0.38f, minAngle.toDouble(), r * 0.18f, kotlin.math.max(size / 260f, 1.2f), 0xFF111111.toInt())
+                c.drawCircle(cx - r * 0.48f, cy - r * 0.38f, r * 0.02f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = orange })
+                // Date circle.
+                val dowPaint = paint(0xFF111111.toInt(), r * 0.09f, bold = true)
+                drawRaisedText(c, dow, cx - r * 0.48f, cy + r * 0.34f + dowPaint.textSize * 0.35f, dowPaint, size, false)
+                val dayPaint = paint(0xFF111111.toInt(), r * 0.14f, bold = true)
+                drawRaisedText(c, day.toString(), cx - r * 0.48f, cy + r * 0.48f + dayPaint.textSize * 0.35f, dayPaint, size, false)
+                // Orange figure-8: two stacked rings.
+                val eightPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                    color = orange
+                    style = Paint.Style.STROKE
+                    strokeWidth = kotlin.math.max(size / 90f, 2.5f)
+                }
+                c.drawCircle(cx + r * 0.48f, cy - r * 0.28f, r * 0.16f, eightPaint)
+                c.drawCircle(cx + r * 0.48f, cy + r * 0.06f, r * 0.16f, eightPaint)
+                // Battery beside the 8.
+                val batPaint = paint(orange, r * 0.13f, bold = true)
+                drawRaisedText(c, "${battery ?: "--"}%", cx + r * 0.80f, cy - r * 0.08f + batPaint.textSize * 0.35f, batPaint, size, false)
+                val batLab = paint(grey, r * 0.045f)
+                drawRaisedText(c, "BATTERY", cx + r * 0.80f, cy + r * 0.08f + batLab.textSize * 0.35f, batLab, size, false)
+            }
+            4 -> {
+                // Dot-matrix time + battery arc (top-right) + white date circle (bottom-right).
+                val p = r * 0.05f
+                val timeW = 28 * p
+                val x0 = cx - r * 0.05f - timeW / 2f
+                val y0 = cy - r * 0.12f - 3.5f * p
+                drawDotText(c, hourStr, x0, y0, p, white)
+                drawDotText(c, minStr, x0 + 16 * p, y0, p, white)
+                drawGaugeArc(c, cx + r * 0.58f, cy - r * 0.50f, r * 0.16f, (battery ?: 0) / 100f, orange, kotlin.math.max(size / 130f, 2f))
+                val batPaint = paint(white, r * 0.075f, bold = true)
+                drawRaisedText(c, "${battery ?: "--"}", cx + r * 0.58f, cy - r * 0.50f + batPaint.textSize * 0.35f, batPaint, size, false)
+                val batLab = paint(grey, r * 0.04f)
+                drawRaisedText(c, "BATTERY", cx + r * 0.58f, cy - r * 0.50f + r * 0.12f, batLab, size, false)
+                c.drawCircle(cx + r * 0.52f, cy + r * 0.45f, r * 0.24f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = white })
+                val dowPaint = paint(0xFF111111.toInt(), r * 0.09f, bold = true)
+                drawRaisedText(c, dow, cx + r * 0.52f, cy + r * 0.41f + dowPaint.textSize * 0.35f, dowPaint, size, false)
+                val dayPaint = paint(0xFF111111.toInt(), r * 0.14f, bold = true)
+                drawRaisedText(c, day.toString(), cx + r * 0.52f, cy + r * 0.55f + dayPaint.textSize * 0.35f, dayPaint, size, false)
+            }
+            else -> {
+                // Concentric rings + hour (top-left) and seconds (bottom-right) in dots.
+                val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                    color = Color.argb(120, 255, 255, 255)
+                    style = Paint.Style.STROKE
+                    strokeWidth = kotlin.math.max(size / 400f, 0.8f)
+                }
+                for (rad in floatArrayOf(0.30f, 0.45f, 0.60f, 0.75f)) {
+                    c.drawCircle(cx - r * 0.05f, cy, r * rad, ringPaint)
+                }
+                drawDotText(c, hourStr, cx - r * 0.62f, cy - r * 0.55f, r * 0.055f, white)
+                drawDotText(c, secStr, cx + r * 0.35f, cy + r * 0.35f, r * 0.045f, white)
+            }
+        }
+        c.restore()
+    }
+
+    /**
+     * Braun (v3.11, "Featured"): the clean white wall clock from his
+     * photo — big red hour numerals, small blue minute numerals 1-60
+     * around the rim, BRAUN under 12, quarter labels (o'clock, 1/4 to,
+     * 1/4 past, 1/2 past) around a thin inner circle, red hour hand,
+     * blue minute hand, blue centre dot. No second hand, like the photo.
+     * The red and blue are fixed constants — the dial's identity.
+     */
+    private fun drawBraun(c: Canvas, dial: Dial, size: Int, r: Float, time: Calendar, opts: DialSettings = DialSettings()) {
+        val cx = size / 2f
+        val cy = size / 2f
+        val red = 0xFFD32F2F.toInt()
+        val blue = 0xFF1E3A8A.toInt()
+        val ink = 0xFF1A1A1A.toInt()
+        val grey = 0xFF6B7280.toInt()
+
+        c.drawCircle(cx, cy, r, dialSurfacePaint(cx, cy, r, dial.face, 1f))
+        c.save()
+        c.clipPath(Path().apply { addCircle(cx, cy, r, Path.Direction.CW) })
+
+        // Minute numerals 1..60, small blue around the rim (5s bolder).
+        val minPaint = paint(blue, r * 0.052f)
+        val minBoldPaint = paint(blue, r * 0.064f, bold = true)
+        for (m in 1..60) {
+            val (x, y) = point(cx, cy, r * 0.88f, m * 6.0)
+            val p = if (m % 5 == 0) minBoldPaint else minPaint
+            drawRaisedText(c, m.toString(), x, y + p.textSize * 0.35f, p, size, false)
+        }
+        // Hour numerals 1..12, big red.
+        val hourPaint = paint(red, r * 0.17f, bold = true)
+        for (h in 1..12) {
+            val (x, y) = point(cx, cy, r * 0.70f, h * 30.0)
+            drawRaisedText(c, h.toString(), x, y + hourPaint.textSize * 0.35f, hourPaint, size, false)
+        }
+        // BRAUN under 12.
+        val brandPaint = paint(ink, r * 0.075f, bold = true)
+        drawRaisedText(c, "BRAUN", cx, cy - r * 0.42f + brandPaint.textSize * 0.35f, brandPaint, size, false)
+        // Thin inner circle with arrowheads at the quarters.
+        val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(110, 30, 58, 138)
+            style = Paint.Style.STROKE
+            strokeWidth = kotlin.math.max(size / 320f, 0.9f)
+        }
+        c.drawCircle(cx, cy, r * 0.30f, circlePaint)
+        val arrowPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = blue }
+        for (a in 0 until 4) {
+            val deg = a * 90.0
+            val (tx, ty) = point(cx, cy, r * 0.30f, deg)
+            val rad = Math.toRadians(deg)
+            val dx = kotlin.math.sin(rad).toFloat()
+            val dy = -kotlin.math.cos(rad).toFloat()
+            val px = -dy
+            val py = dx
+            val s = r * 0.03f
+            val tri = Path().apply {
+                moveTo(tx + dx * s, ty + dy * s)
+                lineTo(tx - dx * s * 0.4f + px * s * 0.7f, ty - dy * s * 0.4f + py * s * 0.7f)
+                lineTo(tx - dx * s * 0.4f - px * s * 0.7f, ty - dy * s * 0.4f - py * s * 0.7f)
+                close()
+            }
+            c.drawPath(tri, arrowPaint)
+        }
+        // Quarter labels.
+        val labelPaint = paint(grey, r * 0.055f)
+        drawRaisedText(c, "o'clock", cx, cy - r * 0.17f + labelPaint.textSize * 0.35f, labelPaint, size, false)
+        drawRaisedText(c, "1/4 to", cx - r * 0.48f, cy + labelPaint.textSize * 0.35f, labelPaint, size, false)
+        drawRaisedText(c, "1/4 past", cx + r * 0.48f, cy + labelPaint.textSize * 0.35f, labelPaint, size, false)
+        drawRaisedText(c, "1/2 past", cx, cy + r * 0.42f + labelPaint.textSize * 0.35f, labelPaint, size, false)
+        // Hands: red hour, blue minute.
+        val minute = time.get(Calendar.MINUTE)
+        val hourAngle = ((time.get(Calendar.HOUR) % 12) + minute / 60f) * 30f
+        val minuteAngle = minute * 6f
+        taperedHand(c, cx, cy, hourAngle.toDouble(), r * 0.52f, size / 28f, size / 90f, red)
+        taperedHand(c, cx, cy, minuteAngle.toDouble(), r * 0.78f, size / 36f, size / 110f, blue)
+        c.drawCircle(cx, cy, r * 0.05f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = blue })
+        c.restore()
+    }
+
+    /** Tapered hand: a filled path, wide at the base, narrow at the tip. */
+    private fun taperedHand(c: Canvas, cx: Float, cy: Float, angleDeg: Double, len: Float, baseW: Float, tipW: Float, color: Int) {
+        val rad = Math.toRadians(angleDeg - 90.0)
+        val dx = cos(rad).toFloat()
+        val dy = sin(rad).toFloat()
+        val px = -dy
+        val py = dx
+        val tipX = cx + dx * len
+        val tipY = cy + dy * len
+        val path = Path().apply {
+            moveTo(cx + px * baseW, cy + py * baseW)
+            lineTo(tipX + px * tipW, tipY + py * tipW)
+            lineTo(tipX - px * tipW, tipY - py * tipW)
+            lineTo(cx - px * baseW, cy - py * baseW)
+            close()
+        }
+        c.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { this.color = color })
+    }
+
+    private fun drawAurora(c: Canvas, cx: Float, cy: Float, r: Float, time: Calendar, opts: DialSettings) {
+        val top = opts.auroraTop ?: AURORA_LAGOON.first
+        val mid = opts.auroraMid ?: AURORA_LAGOON.second
+        val base = opts.auroraBase ?: AURORA_LAGOON.third
+        val t = time.get(Calendar.MINUTE) + time.get(Calendar.SECOND) / 60f
+        val blob = { fx: Float, fy: Float, color: Int, rad: Float, phase: Float ->
+            val dx = sin(t * 0.05f + phase) * r * 0.05f
+            val dy = cos(t * 0.04f + phase) * r * 0.05f
+            val bx = cx + fx * r + dx
+            val by = cy + fy * r + dy
+            val radius = rad * r
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                shader = RadialGradient(
+                    bx, by, radius,
+                    intArrayOf(Color.argb(150, Color.red(color), Color.green(color), Color.blue(color)), Color.TRANSPARENT),
+                    floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+                )
+            }
+            c.drawCircle(bx, by, radius, paint)
+        }
+        blob(0f, -0.52f, top, 0.62f, 0f)
+        blob(-0.48f, 0.05f, mid, 0.58f, 2.1f)
+        blob(0.48f, 0.02f, mid, 0.58f, 4.2f)
+        blob(-0.30f, 0.55f, base, 0.60f, 1.2f)
+        blob(0.32f, 0.55f, base, 0.60f, 3.3f)
+    }
+
+    private fun drawNoir24(c: Canvas, dial: Dial, size: Int, r: Float, time: Calendar, opts: DialSettings = DialSettings()) {
+        val cx = size / 2f
+        val cy = size / 2f
+        val accent = dial.accent
+        val isDark = luminance(dial.face) < 0.4f
+        val subInk = if (isDark) 255 else 20
+
+        // Face with deep subtle vignette
+        c.drawCircle(cx, cy, r, dialSurfacePaint(cx, cy, r, dial.face, 1f))
+        val rim = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(65, 0, 0, 0)
+            style = Paint.Style.STROKE
+            strokeWidth = size / 200f
+        }
+        c.drawCircle(cx, cy, r, rim)
+
+        c.save()
+        c.clipPath(Path().apply { addCircle(cx, cy, r, Path.Direction.CW) })
+
+        if (opts.aurora) drawAurora(c, cx, cy, r, time, opts)
+
+        // Minute track around the edge.
+        val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(115, subInk, subInk, subInk)
+            strokeWidth = kotlin.math.max(size / 320f, 0.9f)
+            strokeCap = Paint.Cap.ROUND
+        }
+        for (m in 0 until 60) {
+            val long = m % 5 == 0
+            val (x1, y1) = point(cx, cy, r * (if (long) 0.90f else 0.93f), m * 6.0)
+            val (x2, y2) = point(cx, cy, r * 0.97f, m * 6.0)
+            c.drawLine(x1, y1, x2, y2, tickPaint)
+        }
+
+        // Accent minute marker on the edge track at the current minute
+        val minuteAngle = time.get(Calendar.MINUTE) * 6.0
+        val markerPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = accent
+            strokeWidth = kotlin.math.max(size / 125f, 1.5f)
+            strokeCap = Paint.Cap.ROUND
+        }
+        val (mkx1, mky1) = point(cx, cy, r * 0.885f, minuteAngle)
+        val (mkx2, mky2) = point(cx, cy, r * 0.98f, minuteAngle)
+        c.drawLine(mkx1, mky1, mkx2, mky2, markerPaint)
+
+        // Weather on top
+        if (opts.showWeather) {
+            opts.weatherLine?.let { line ->
+                val temp = line.substringBefore(" ")
+                val top = cy - r * 0.80f
+                val cloud = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = Color.argb(220, subInk, subInk, subInk) }
+                val cw = r * 0.115f
+                val ccx = cx - r * 0.20f
+                c.drawCircle(ccx - cw * 0.45f, top + cw * 0.28f, cw * 0.42f, cloud)
+                c.drawCircle(ccx, top, cw * 0.55f, cloud)
+                c.drawCircle(ccx + cw * 0.5f, top + cw * 0.3f, cw * 0.4f, cloud)
+                c.drawRoundRect(RectF(ccx - cw * 0.85f, top, ccx + cw * 0.9f, top + cw * 0.62f), cw * 0.3f, cw * 0.3f, cloud)
+                val wPaint = paint(Color.argb(225, subInk, subInk, subInk), r * 0.085f, bold = true)
+                drawRaisedText(c, temp, cx + r * 0.17f, top + cw * 0.45f + wPaint.textSize * 0.35f, wPaint, size, false)
+            }
+        }
+
+        // Subtle focus glow behind the centre numerals
+        c.drawRoundRect(
+            RectF(cx - r * 0.21f, cy - r * 0.36f, cx + r * 0.21f, cy + r * 0.37f),
+            r * 0.12f, r * 0.12f,
+            Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = if (isDark) Color.argb(26, 255, 255, 255) else Color.argb(18, 0, 0, 0)
+            }
+        )
+
+        // Hour strip: 24h or 12h with smooth flank fade
+        val hourPaint = paint(dial.hands, r * 0.31f, bold = true)
+        val hy = cy - r * 0.16f
+        if (opts.hour24) {
+            val hour24 = time.get(Calendar.HOUR_OF_DAY)
+            for (i in -2..2) {
+                val h = (hour24 + i + 24) % 24
+                val x = cx + i * r * 0.36f
+                if (i == 0) drawRaisedText(c, "%02d".format(h), x, hy + hourPaint.textSize * 0.35f, hourPaint, size, false)
+                else {
+                    val a = if (kotlin.math.abs(i) == 1) 155 else 75
+                    val flank = paint(Color.argb(a, Color.red(dial.hands), Color.green(dial.hands), Color.blue(dial.hands)), r * 0.125f)
+                    drawRaisedText(c, "%02d".format(h), x, hy + flank.textSize * 0.35f, flank, size, false)
+                }
+            }
+        } else {
+            val h12raw = time.get(Calendar.HOUR) % 12
+            val hour12 = if (h12raw == 0) 12 else h12raw
+            for (i in -2..2) {
+                val h = ((hour12 - 1 + i + 120) % 12) + 1
+                val x = cx + i * r * 0.36f
+                if (i == 0) drawRaisedText(c, "%02d".format(h), x, hy + hourPaint.textSize * 0.35f, hourPaint, size, false)
+                else {
+                    val a = if (kotlin.math.abs(i) == 1) 155 else 75
+                    val flank = paint(Color.argb(a, Color.red(dial.hands), Color.green(dial.hands), Color.blue(dial.hands)), r * 0.125f)
+                    drawRaisedText(c, "%02d".format(h), x, hy + flank.textSize * 0.35f, flank, size, false)
+                }
+            }
+            val ampm = if (time.get(Calendar.AM_PM) == Calendar.AM) "AM" else "PM"
+            val apPaint = paint(Color.argb(185, subInk, subInk, subInk), r * 0.06f, bold = true)
+            drawRaisedText(c, ampm, cx, cy - r * 0.42f + apPaint.textSize * 0.35f, apPaint, size, false)
+        }
+
+        // Minute strip with smooth flank fade
+        val minute = time.get(Calendar.MINUTE)
+        val minPaint = paint(accent, r * 0.27f, bold = true)
+        val my = cy + r * 0.20f
+        for (i in -3..3) {
+            val m = (minute + i + 60) % 60
+            val x = cx + i * r * 0.235f
+            if (i == 0) drawRaisedText(c, "%02d".format(m), x, my + minPaint.textSize * 0.35f, minPaint, size, false)
+            else {
+                val a = when (kotlin.math.abs(i)) { 1 -> 185; 2 -> 115; else -> 55 }
+                val flank = paint(Color.argb(a, Color.red(accent), Color.green(accent), Color.blue(accent)), r * 0.10f)
+                drawRaisedText(c, "%02d".format(m), x, my + flank.textSize * 0.35f, flank, size, false)
+            }
+        }
+
+        // Date line — auto-fit to the circle chord at y = 0.52r so long dates never clip
+        val dateText = java.text.SimpleDateFormat("EEEE d MMMM", java.util.Locale.ENGLISH).format(time.time)
+        var dSize = r * 0.085f
+        val datePaint = paint(Color.argb(205, subInk, subInk, subInk), dSize)
+        val maxDateW = r * 1.48f
+        while (datePaint.measureText(dateText) > maxDateW && dSize > r * 0.045f) {
+            dSize *= 0.92f
+            datePaint.textSize = dSize
+        }
+        drawRaisedText(c, dateText, cx, cy + r * 0.52f + datePaint.textSize * 0.35f, datePaint, size, false)
+
+        if (opts.showBattery) {
+            opts.batteryPct?.let { pct ->
+                val bPaint = paint(Color.argb(175, subInk, subInk, subInk), r * 0.07f)
+                drawRaisedText(c, "Battery $pct%", cx, cy + r * 0.68f + bPaint.textSize * 0.35f, bPaint, size, false)
+            }
+        }
+        if (opts.secondHand) {
+            val sPaint = paint(Color.argb(170, subInk, subInk, subInk), r * 0.06f, bold = true)
+            drawRaisedText(c, "%02ds".format(time.get(Calendar.SECOND)), cx, cy + r * 0.80f + sPaint.textSize * 0.35f, sPaint, size, false)
+            val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = accent
+                style = Paint.Style.STROKE
+                strokeWidth = kotlin.math.max(size / 340f, 1.2f)
+                strokeCap = Paint.Cap.ROUND
+            }
+            val arcRect = RectF(cx - r * 0.982f, cy - r * 0.982f, cx + r * 0.982f, cy + r * 0.982f)
+            c.drawArc(arcRect, -90f, time.get(Calendar.SECOND) * 6f, false, arcPaint)
+        }
+
+        c.restore()
+    }
+
+    /**
+     * Chrono (v3.9.9, "Featured"): the white chronograph from the photo —
+     * black Arabic hours (12, 3 and 6 give way to the subdials and the
+     * date window), minute track with 05..60 numerals, a 30-minute
+     * counter at 12 and a 12-hour counter at 6 whose hands follow the
+     * real time, a date window at 3, tapered black hands and a thin
+     * centre seconds hand. Draws its own hands here (like Klokers), so
+     * it needs a full re-render every second — see needsFullSecondRender.
+     */
+    private fun drawChrono(c: Canvas, dial: Dial, size: Int, r: Float, time: Calendar, opts: DialSettings = DialSettings(), includeHands: Boolean = true) {
+        val cx = size / 2f
+        val cy = size / 2f
+        val ink = dial.hands
+        val accent = dial.accent
+        val isDark = luminance(dial.face) < 0.38f
+
+        // Enamel / sunburst face
+        c.drawCircle(cx, cy, r, dialSurfacePaint(cx, cy, r, dial.face, 1f))
+        val rim = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = if (isDark) Color.argb(80, 255, 255, 255) else Color.argb(70, 0, 0, 0)
+            style = Paint.Style.STROKE
+            strokeWidth = size / 200f
+        }
+        c.drawCircle(cx, cy, r, rim)
+
+        c.save()
+        c.clipPath(Path().apply { addCircle(cx, cy, r, Path.Direction.CW) })
+
+        // Precision railroad outer minute track
+        val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(175, Color.red(ink), Color.green(ink), Color.blue(ink))
+            strokeWidth = kotlin.math.max(size / 310f, 0.9f)
+            strokeCap = Paint.Cap.ROUND
+        }
+        val majorTickPaint = Paint(tickPaint).apply {
+            strokeWidth = kotlin.math.max(size / 210f, 1.2f)
+        }
+        for (m in 0 until 60) {
+            val long = m % 5 == 0
+            val (x1, y1) = point(cx, cy, r * (if (long) 0.895f else 0.930f), m * 6.0)
+            val (x2, y2) = point(cx, cy, r * 0.97f, m * 6.0)
+            c.drawLine(x1, y1, x2, y2, if (long) majorTickPaint else tickPaint)
+        }
+        val minNumPaint = paint(ink, r * 0.062f, bold = true)
+        for (m in 0 until 60 step 5) {
+            c.save()
+            c.rotate(m * 6f, cx, cy)
+            drawRaisedText(c, if (m == 0) "60" else "%02d".format(m), cx, cy - r * 0.842f + minNumPaint.textSize * 0.35f, minNumPaint, size, false)
+            c.restore()
+        }
+
+        // Hour numerals — 12, 6, and (if dateWindow) 3 give way to subdials & date aperture
+        val hourPaint = paint(ink, r * 0.132f, bold = true)
+        for (h in 1..12) {
+            if (h == 6 || h == 12) continue
+            if (h == 3 && opts.dateWindow && dial.dateAt == 3) continue
+            val (x, y) = point(cx, cy, r * 0.70f, h * 30.0)
+            drawRaisedText(c, h.toString(), x, y + hourPaint.textSize * 0.35f, hourPaint, size, false)
+        }
+
+        // Recessed concentric guilloché subdial
+        val subBg = if (isDark) lightenColor(dial.face, 0.08f) else shadeColor(dial.face, 0.94f)
+        val subEdge = if (isDark) shadeColor(dial.face, 0.5f) else shadeColor(dial.face, 0.86f)
+        fun subdial(scx: Float, scy: Float, sr: Float, labels: List<Pair<Double, String>>, handDeg: Double) {
+            c.drawCircle(scx, scy, sr, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                shader = RadialGradient(scx, scy, sr, intArrayOf(subBg, subEdge), floatArrayOf(0.55f, 1f), Shader.TileMode.CLAMP)
+            })
+            // Concentric snail-turn micro-grooves
+            val groove = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = if (isDark) Color.argb(18, 255, 255, 255) else Color.argb(18, 0, 0, 0)
+                style = Paint.Style.STROKE
+                strokeWidth = kotlin.math.max(size / 520f, 0.6f)
+            }
+            var gr = sr * 0.35f
+            while (gr < sr * 0.92f) {
+                c.drawCircle(scx, scy, gr, groove)
+                gr += sr * 0.10f
+            }
+            // Beveled rim
+            c.drawCircle(scx, scy, sr, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(110, Color.red(ink), Color.green(ink), Color.blue(ink))
+                style = Paint.Style.STROKE
+                strokeWidth = kotlin.math.max(size / 360f, 0.9f)
+            })
+            val tp = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(150, Color.red(ink), Color.green(ink), Color.blue(ink))
+                strokeWidth = kotlin.math.max(size / 380f, 0.8f)
+                strokeCap = Paint.Cap.ROUND
+            }
+            for (t in 0 until 30) {
+                val long = t % 5 == 0
+                val (x1, y1) = point(scx, scy, sr * (if (long) 0.78f else 0.84f), t * 12.0)
+                val (x2, y2) = point(scx, scy, sr * 0.93f, t * 12.0)
+                c.drawLine(x1, y1, x2, y2, tp)
+            }
+            val lp = paint(ink, sr * 0.28f, bold = true)
+            for ((deg, txt) in labels) {
+                val (x, y) = point(scx, scy, sr * 0.59f, deg)
+                drawRaisedText(c, txt, x, y + lp.textSize * 0.35f, lp, size, false)
+            }
+            // Counterweighted subdial hand
+            val (hx, hy) = point(scx, scy, sr * 0.74f, handDeg)
+            val (tx, ty) = point(scx, scy, sr * 0.20f, handDeg + 180.0)
+            c.drawLine(tx, ty, hx, hy, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = accent
+                strokeWidth = kotlin.math.max(size / 250f, 1.1f)
+                strokeCap = Paint.Cap.ROUND
+            })
+            c.drawCircle(scx, scy, size / 145f, paint(accent))
+        }
+
+        val minute = time.get(Calendar.MINUTE)
+        subdial(cx, cy - r * 0.52f, r * 0.24f,
+            listOf(0.0 to "30", 60.0 to "5", 120.0 to "10", 180.0 to "15", 240.0 to "20", 300.0 to "25"),
+            (minute % 30) * 12.0)
+        val hour12 = time.get(Calendar.HOUR) % 12
+        subdial(cx, cy + r * 0.52f, r * 0.24f,
+            listOf(0.0 to "12", 60.0 to "2", 120.0 to "4", 180.0 to "6", 240.0 to "8", 300.0 to "10"),
+            hour12 * 30.0)
+
+        // Beveled date window at 3
+        if (opts.dateWindow && dial.dateAt == 3) {
+            val dw = r * 0.175f
+            val dh = r * 0.145f
+            val dx = cx + r * 0.68f
+            val rect = RectF(dx - dw / 2f, cy - dh / 2f, dx + dw / 2f, cy + dh / 2f)
+            c.drawRoundRect(rect, size / 180f, size / 180f, paint(0xFFFFFFFF.toInt()))
+            c.drawRoundRect(rect, size / 180f, size / 180f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(140, 0, 0, 0)
+                style = Paint.Style.STROKE
+                strokeWidth = kotlin.math.max(size / 360f, 1f)
+            })
+            val dPaint = paint(0xFF111111.toInt(), r * 0.105f, bold = true)
+            c.drawText("%02d".format(time.get(Calendar.DAY_OF_MONTH)), dx, cy + dPaint.textSize * 0.35f, dPaint)
+        }
+
+        if (opts.brand) {
+            val bPaint = paint(ink, r * 0.055f, bold = true).apply { letterSpacing = 0.08f }
+            drawRaisedText(c, "CHRONOSCOPE", cx - r * 0.34f, cy - r * 0.10f + bPaint.textSize * 0.35f, bPaint, size, false)
+        }
+
+        if (includeHands) {
+            DialRealism.drawHands(
+                c, cx, cy, r, size, time,
+                handColor = ink,
+                secondColor = if (accent == ink) 0xFFC62828.toInt() else accent,
+                showSecond = true, // Chrono centre seconds always run
+                hours24 = false, thin = false,
+                lume = isDark, glow = false, sweep = opts.sweepSecond
+            )
+        }
+
+        c.restore()
+    }
+
+    /** One planet on the Planetarium: angle°, orbit radius, colour, dot radius. */
+    private data class PlanetDot(val deg: Double, val orbit: Float, val color: Int, val dot: Float)
+
+    /**
+     * Planetarium (v3.9.9, "Featured"): the deep-blue starry dial from
+     * the photo — concentric orbit rings, planets fixed where the photo
+     * has them, a gold sun at the centre, a month ring with a gold
+     * marker on the current month, and thin gold hands. No numerals, no
+     * date window. The planets do not move: their true positions need
+     * astronomy, and a fake orbit would be a lie on a watch.
+     */
+    private fun drawPlanet(c: Canvas, dial: Dial, size: Int, r: Float, time: Calendar, opts: DialSettings = DialSettings()) {
+        val cx = size / 2f
+        val cy = size / 2f
+        val gold = dial.hands
+        val zodiacGold = dial.accent
+
+        // Deep cosmic starry aventurine face
+        val facePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = RadialGradient(cx, cy, r,
+                intArrayOf(lightenColor(dial.face, 0.10f), dial.face, shadeColor(dial.face, 0.65f)),
+                floatArrayOf(0f, 0.6f, 1f), Shader.TileMode.CLAMP)
+        }
+        c.drawCircle(cx, cy, r, facePaint)
+        val rim = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(90, 212, 175, 55)
+            style = Paint.Style.STROKE
+            strokeWidth = kotlin.math.max(size / 220f, 1f)
+        }
+        c.drawCircle(cx, cy, r, rim)
+
+        c.save()
+        c.clipPath(Path().apply { addCircle(cx, cy, r, Path.Direction.CW) })
+
+        // Stars: deterministic positions
+        fun frac(x: Double): Double = x - kotlin.math.floor(x)
+        val starPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+        for (i in 1..125) {
+            val a1 = frac(kotlin.math.sin(i * 12.9898) * 43758.5453)
+            val a2 = frac(kotlin.math.sin(i * 78.233) * 12543.1234)
+            val a3 = frac(kotlin.math.sin(i * 39.346) * 9876.5432)
+            val (sx, sy) = point(cx, cy, kotlin.math.sqrt(a2).toFloat() * r * 0.92f, a1 * 360.0)
+            starPaint.color = Color.argb((95 + a3 * 160).toInt(), 255, 255, 255)
+            c.drawCircle(sx, sy, size / (520f - (a3 * 250f).toFloat()), starPaint)
+        }
+
+        // Orbit rings
+        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(80, 255, 255, 255)
+            style = Paint.Style.STROKE
+            strokeWidth = kotlin.math.max(size / 650f, 0.7f)
+        }
+        for (k in 1..5) c.drawCircle(cx, cy, r * (0.155f * k), ringPaint)
+
+        // 3D shaded planets with spherical specular highlight (+ Saturn ring on planet 4)
+        val planets = listOf(
+            PlanetDot(305.0, 0.775f, 0xFF9FC3E8.toInt(), 0.032f),
+            PlanetDot(195.0, 0.62f, 0xFF9FB2C8.toInt(), 0.025f),
+            PlanetDot(215.0, 0.465f, 0xFFD94A38.toInt(), 0.027f),
+            PlanetDot(40.0, 0.62f, 0xFFE8C874.toInt(), 0.035f),
+            PlanetDot(155.0, 0.775f, 0xFFE29382.toInt(), 0.023f),
+            PlanetDot(100.0, 0.31f, 0xFFC5D0DF.toInt(), 0.021f)
+        )
+        planets.forEachIndexed { idx, p ->
+            val (px, py) = point(cx, cy, p.orbit * r, p.deg)
+            val pr = p.dot * r
+            c.drawCircle(px, py, pr, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                shader = RadialGradient(
+                    px - pr * 0.35f, py - pr * 0.35f, pr * 1.45f,
+                    intArrayOf(lightenColor(p.color, 0.48f), p.color, shadeColor(p.color, 0.38f)),
+                    floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+                )
+            })
+            if (idx == 3) {
+                // Saturn ring tilt
+                c.save()
+                c.translate(px, py)
+                c.rotate(-25f)
+                c.drawOval(RectF(-pr * 1.85f, -pr * 0.52f, pr * 1.85f, pr * 0.52f), Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                    color = Color.argb(175, 240, 210, 140)
+                    style = Paint.Style.STROKE
+                    strokeWidth = kotlin.math.max(pr * 0.22f, 1f)
+                })
+                c.restore()
+            }
+        }
+
+        // Zodiac, Month, and Degree rings (spaced cleanly so the outer month pointer never overlaps degree numerals)
+        val zodiac = arrayOf("CAPRICORN", "AQUARIUS", "PISCES", "ARIES", "TAURUS", "GEMINI",
+            "CANCER", "LEO", "VIRGO", "LIBRA", "SCORPIO", "SAGITTARIUS")
+        val zPaint = paint(Color.argb(215, Color.red(zodiacGold), Color.green(zodiacGold), Color.blue(zodiacGold)), r * 0.028f, bold = true)
+        for (i in zodiac.indices) {
+            c.save()
+            c.rotate(i * 30f, cx, cy)
+            drawRaisedText(c, zodiac[i], cx, cy - r * 0.825f + zPaint.textSize * 0.35f, zPaint, size, false)
+            c.restore()
+        }
+
+        val months = arrayOf("JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE",
+            "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER")
+        val mPaint = paint(Color.argb(225, 255, 255, 255), r * 0.040f, bold = true)
+        for (i in months.indices) {
+            c.save()
+            c.rotate(i * 30f, cx, cy)
+            drawRaisedText(c, months[i], cx, cy - r * 0.880f + mPaint.textSize * 0.35f, mPaint, size, false)
+            c.restore()
+        }
+
+        val dPaint = paint(Color.argb(180, 255, 255, 255), r * 0.027f)
+        for (i in 0 until 12) {
+            c.save()
+            c.rotate(i * 30f, cx, cy)
+            drawRaisedText(c, "${i * 30}", cx, cy - r * 0.935f + dPaint.textSize * 0.35f, dPaint, size, false)
+            c.restore()
+        }
+
+        // Bezel-edge gold current-month pointer (sits cleanly at 0.962r..0.992r outside the degree ring)
+        val monthAngle = time.get(Calendar.MONTH) * 30.0
+        val (mx, my) = point(cx, cy, r * 0.992f, monthAngle)
+        val rad = Math.toRadians(monthAngle - 90.0)
+        val ox = cos(rad).toFloat()
+        val oy = sin(rad).toFloat()
+        val s = size / 95f
+        val tri = Path().apply {
+            moveTo(mx - ox * s * 0.95f, my - oy * s * 0.95f)
+            lineTo(mx - oy * s * 0.65f, my + ox * s * 0.65f)
+            lineTo(mx + oy * s * 0.65f, my - ox * s * 0.65f)
+            close()
+        }
+        c.drawPath(tri, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = gold })
+
+        // Gold hands + glowing sun at centre
+        val hourAngle = ((time.get(Calendar.HOUR) % 12) + time.get(Calendar.MINUTE) / 60f) * 30f
+        val minAngle = (time.get(Calendar.MINUTE) + time.get(Calendar.SECOND) / 60f) * 6f
+        taperedHand(c, cx, cy, hourAngle.toDouble(), r * 0.50f, r * 0.024f, r * 0.006f, gold)
+        taperedHand(c, cx, cy, minAngle.toDouble(), r * 0.74f, r * 0.019f, r * 0.005f, gold)
+
+        // Sun corona + golden sun sphere
+        c.drawCircle(cx, cy, r * 0.11f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = RadialGradient(cx, cy, r * 0.11f,
+                intArrayOf(Color.argb(120, Color.red(gold), Color.green(gold), Color.blue(gold)), Color.TRANSPARENT),
+                floatArrayOf(0.3f, 1f), Shader.TileMode.CLAMP)
+        })
+        c.drawCircle(cx, cy, r * 0.056f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = RadialGradient(cx - r * 0.018f, cy - r * 0.018f, r * 0.08f,
+                intArrayOf(lightenColor(gold, 0.5f), gold, shadeColor(gold, 0.7f)),
+                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+        })
+        c.drawCircle(cx, cy, r * 0.076f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = gold
+            style = Paint.Style.STROKE
+            strokeWidth = kotlin.math.max(size / 480f, 0.8f)
+        })
 
         c.restore()
     }
@@ -759,24 +1874,33 @@ object DialRenderer {
         val cx = size / 2f
         val cy = size / 2f
         val faceRect = RectF(cx - r, cy - r, cx + r, cy + r)
+        val isDark = luminance(dial.face) < 0.35f
 
-        // Face
-        val facePaint = paint(dial.face)
+        // Enamel / sunburst dial dish
+        val facePaint = dialSurfacePaint(cx, cy, r, dial.face, 1f)
         if (dial.squircle) {
             c.drawRoundRect(faceRect, r * 0.30f, r * 0.30f, facePaint)
         } else {
             c.drawCircle(cx, cy, r, facePaint)
         }
-        // Thin rim
-        val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(60, 0, 0, 0)
+        // Thin rim + subtle inner chapter hairline
+        val rim = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = if (isDark) Color.argb(80, 255, 255, 255) else Color.argb(65, 0, 0, 0)
             style = Paint.Style.STROKE
             strokeWidth = size / 200f
         }
         if (dial.squircle) c.drawRoundRect(faceRect, r * 0.30f, r * 0.30f, rim)
         else c.drawCircle(cx, cy, r, rim)
 
-        // Faint guilloche rings on the 24h dial (clipped to the face so they never spill onto the bezel)
+        if (!dial.squircle) {
+            c.drawCircle(cx, cy, r * 0.87f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(38, Color.red(dial.hands), Color.green(dial.hands), Color.blue(dial.hands))
+                style = Paint.Style.STROKE
+                strokeWidth = kotlin.math.max(size / 420f, 0.8f)
+            })
+        }
+
+        // Faint guilloche rings on the 24h dial
         if (dial.hours24) {
             c.save()
             if (dial.squircle) {
@@ -784,10 +1908,10 @@ object DialRenderer {
             } else {
                 c.clipPath(Path().apply { addCircle(cx, cy, r, Path.Direction.CW) })
             }
-            val g = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(22, 0, 0, 0)
+            val g = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = if (isDark) Color.argb(24, 255, 255, 255) else Color.argb(24, 0, 0, 0)
                 style = Paint.Style.STROKE
-                strokeWidth = size / 400f
+                strokeWidth = kotlin.math.max(size / 400f, 0.8f)
             }
             var rr = r * 0.15f
             while (rr < r * 0.9f) {
@@ -797,35 +1921,45 @@ object DialRenderer {
             c.restore()
         }
 
-        // Minute track
+        // Minute track with thicker 5-min markers & accented 12 o'clock baton
         if (opts.minuteTrack) {
-            val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = if (dial.numerals == Numerals.FRENCH) dial.accent else Color.argb(140, 0, 0, 0)
-                strokeWidth = size / 220f
+            val baseCol = if (dial.numerals == Numerals.FRENCH) dial.accent else dial.hands
+            val tick = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(145, Color.red(baseCol), Color.green(baseCol), Color.blue(baseCol))
+                strokeWidth = kotlin.math.max(size / 260f, 0.9f)
+                strokeCap = Paint.Cap.ROUND
+            }
+            val majorTick = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = baseCol
+                strokeWidth = kotlin.math.max(size / 170f, 1.4f)
                 strokeCap = Paint.Cap.ROUND
             }
             for (m in 0 until 60) {
                 val long = m % 5 == 0
-                val (x1, y1) = point(cx, cy, r * (if (long) 0.88f else 0.92f), m * 6.0)
+                val (x1, y1) = point(cx, cy, r * (if (long) 0.875f else 0.92f), m * 6.0)
                 val (x2, y2) = point(cx, cy, r * 0.96f, m * 6.0)
-                c.drawLine(x1, y1, x2, y2, tick)
+                c.drawLine(x1, y1, x2, y2, if (long) majorTick else tick)
             }
         }
 
-        // Numerals / words / dots (glow on the Neon dial)
-        val numR = r * 0.74f
-        val numPaint = paint(dial.hands, r * 0.13f, bold = true).apply {
-            if (dial.glow) setShadowLayer(size / 50f, 0f, 0f, dial.hands)
+        // Numerals / words / metallic indices
+        val numR = r * 0.72f
+        val serifFace = dial.numerals == Numerals.ROMAN || dial.numerals == Numerals.FRENCH
+        val numPaint = paint(dial.hands, r * 0.132f, bold = true).apply {
+            if (serifFace) typeface = chosenTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD))
+            if (dial.glow) setShadowLayer(size / 42f, 0f, 0f, dial.hands)
         }
-        val smallPaint = paint(dial.hands, r * 0.085f, bold = true).apply {
-            if (dial.glow) setShadowLayer(size / 50f, 0f, 0f, dial.hands)
+        val smallPaint = paint(dial.hands, r * 0.084f, bold = true).apply {
+            if (serifFace) typeface = chosenTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD))
+            if (dial.glow) setShadowLayer(size / 42f, 0f, 0f, dial.hands)
         }
         when (dial.numerals) {
             Numerals.ARABIC -> {
                 val count = if (dial.hours24) 24 else 12
-                val p = paint(dial.hands, r * (if (dial.hours24) 0.10f else 0.13f), bold = true)
+                val p = paint(dial.hands, r * (if (dial.hours24) 0.098f else 0.132f), bold = true).apply {
+                    if (dial.glow) setShadowLayer(size / 42f, 0f, 0f, dial.hands)
+                }
                 for (i in 0 until count) {
-                    // 24h dial: 24 at the top, then 1..23 clockwise. 12h dial: 12 at the top.
                     val v = if (dial.hours24) (if (i == 0) 24 else i) else if (i == 0) 12 else i
                     val (x, y) = point(cx, cy, numR, i * (360.0 / count))
                     drawRaisedText(c, v.toString(), x, y + p.textSize * 0.35f, p, size, dial.glow)
@@ -841,39 +1975,44 @@ object DialRenderer {
             }
             Numerals.FRENCH -> {
                 for (i in 0 until 12) {
-                    val (x, y) = point(cx, cy, r * 0.82f, i * 30.0)
+                    val (x, y) = point(cx, cy, r * 0.80f, i * 30.0)
                     drawRaisedText(c, FRENCH[i], x, y + smallPaint.textSize * 0.35f, smallPaint, size, dial.glow)
                 }
-                // Red minute numbers on the track
                 val mp = paint(dial.accent, r * 0.075f, bold = true)
                 for (m in 1..12) {
                     if (dial.dateAt != 0 && opts.dateWindow && m == dial.dateAt) continue
                     val v = if (m == 12) "60" else "%02d".format(m * 5)
-                    val (x, y) = point(cx, cy, r * 0.58f, m * 30.0)
+                    val (x, y) = point(cx, cy, r * 0.56f, m * 30.0)
                     drawRaisedText(c, v, x, y + mp.textSize * 0.35f, mp, size, dial.glow)
                 }
             }
             Numerals.DOTS -> {
-                val dp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = dial.hands }
-                val dshadow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(70, 0, 0, 0) }
-                val dhi = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(60, 255, 255, 255) }
+                // Applied 3D metallic baton & dot indices
                 for (i in 0 until 12) {
                     val (x, y) = point(cx, cy, numR, i * 30.0)
-                    c.drawCircle(x + size / 600f, y + size / 600f, size / 110f, dshadow)
-                    c.drawCircle(x, y, size / 110f, dp)
-                    c.drawCircle(x - size / 900f, y - size / 900f, size / 260f, dhi)
+                    val isQuarter = i % 3 == 0
+                    val dotR = if (isQuarter) size / 85f else size / 115f
+                    c.drawCircle(x + size / 420f, y + size / 380f, dotR, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                        color = Color.argb(80, 0, 0, 0)
+                    })
+                    c.drawCircle(x, y, dotR, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                        shader = RadialGradient(
+                            x - dotR * 0.35f, y - dotR * 0.35f, dotR * 1.4f,
+                            intArrayOf(lightenColor(dial.hands, 0.38f), dial.hands, shadeColor(dial.hands, 0.7f)),
+                            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+                        )
+                    })
                 }
             }
             Numerals.NONE -> {}
         }
 
-        // Brand, small, above centre
         if (opts.brand) {
-            val brand = paint(dial.accent, r * 0.09f, bold = true)
+            val brand = paint(dial.accent, r * 0.088f, bold = true).apply { letterSpacing = 0.16f }
             c.drawText("DIAL", cx, cy - r * 0.32f, brand)
         }
 
-        // Date window
+        // Beveled date aperture
         if (dial.dateAt != 0 && opts.dateWindow) {
             val day = time.get(Calendar.DAY_OF_MONTH).toString()
             val w = r * 0.30f
@@ -883,37 +2022,28 @@ object DialRenderer {
             } else {
                 RectF(cx + r * 0.46f - w / 2, cy - h / 2, cx + r * 0.46f + w / 2, cy + h / 2)
             }
-            val bg = paint(Color.WHITE)
-            val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(120, 0, 0, 0)
+            c.drawRoundRect(rect, h * 0.2f, h * 0.2f, paint(Color.WHITE))
+            val border = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(145, 0, 0, 0)
                 style = Paint.Style.STROKE
-                strokeWidth = size / 400f
+                strokeWidth = kotlin.math.max(size / 360f, 1f)
             }
-            c.drawRoundRect(rect, h * 0.2f, h * 0.2f, bg)
             c.drawRoundRect(rect, h * 0.2f, h * 0.2f, border)
-            // Bevel: dark shade on the top inside edge, light on the bottom
-            val topShade = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(70, 0, 0, 0)
-                strokeWidth = size / 500f
+            val topShade = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(80, 0, 0, 0)
+                strokeWidth = kotlin.math.max(size / 420f, 0.9f)
                 strokeCap = Paint.Cap.ROUND
             }
-            val botLight = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(110, 255, 255, 255)
-                strokeWidth = size / 500f
-                strokeCap = Paint.Cap.ROUND
-            }
-            c.drawLine(rect.left + h * 0.25f, rect.top + size / 500f, rect.right - h * 0.25f, rect.top + size / 500f, topShade)
-            c.drawLine(rect.left + h * 0.25f, rect.bottom - size / 500f, rect.right - h * 0.25f, rect.bottom - size / 500f, botLight)
-            val dp = paint(Color.BLACK, h * 0.62f, bold = true)
+            c.drawLine(rect.left + h * 0.22f, rect.top + size / 440f, rect.right - h * 0.22f, rect.top + size / 440f, topShade)
+            val dp = paint(0xFF141418.toInt(), h * 0.62f, bold = true)
             c.drawText(day, rect.centerX(), rect.centerY() + dp.textSize * 0.35f, dp)
         }
 
         if (includeHands) drawMainHands(c, dial, size, r, time, opts)
     }
 
-    // ---------- digital (seven segment) ----------
+    // ---------- digital (chamfered seven-segment LCD) ----------
 
-    // Segments lit for each digit: a,b,c,d,e,f,g
     private val SEG = mapOf(
         '0' to booleanArrayOf(true, true, true, true, true, true, false),
         '1' to booleanArrayOf(false, true, true, false, false, false, false),
@@ -928,47 +2058,72 @@ object DialRenderer {
     )
 
     private fun drawSegDigit(c: Canvas, d: Char, left: Float, top: Float, w: Float, h: Float, on: Paint, off: Paint) {
-        val t = w * 0.20f
+        val t = w * 0.19f
+        val gap = t * 0.18f
         val segs = SEG[d] ?: return
-        fun hSeg(x: Float, y: Float, lit: Boolean) {
-            c.drawRect(RectF(x, y, x + w, y + t), if (lit) on else off)
+        fun hSeg(x0: Float, y0: Float, x1: Float, lit: Boolean) {
+            val mid = y0 + t / 2f
+            val p = Path().apply {
+                moveTo(x0 + gap, mid)
+                lineTo(x0 + gap + t * 0.55f, y0)
+                lineTo(x1 - gap - t * 0.55f, y0)
+                lineTo(x1 - gap, mid)
+                lineTo(x1 - gap - t * 0.55f, y0 + t)
+                lineTo(x0 + gap + t * 0.55f, y0 + t)
+                close()
+            }
+            c.drawPath(p, if (lit) on else off)
         }
-        fun vSeg(x: Float, y: Float, lit: Boolean) {
-            c.drawRect(RectF(x, y, x + t, y + h / 2), if (lit) on else off)
+        fun vSeg(x0: Float, y0: Float, y1: Float, lit: Boolean) {
+            val mid = x0 + t / 2f
+            val p = Path().apply {
+                moveTo(mid, y0 + gap)
+                lineTo(x0 + t, y0 + gap + t * 0.55f)
+                lineTo(x0 + t, y1 - gap - t * 0.55f)
+                lineTo(mid, y1 - gap)
+                lineTo(x0, y1 - gap - t * 0.55f)
+                lineTo(x0, y0 + gap + t * 0.55f)
+                close()
+            }
+            c.drawPath(p, if (lit) on else off)
         }
-        val hw = w
-        hSeg(left, top, segs[0]) // a
-        vSeg(left + hw - t, top, segs[1]) // b
-        vSeg(left + hw - t, top + h / 2, segs[2]) // c
-        hSeg(left, top + h - t, segs[3]) // d
-        vSeg(left, top + h / 2, segs[4]) // e
-        vSeg(left, top, segs[5]) // f
-        hSeg(left, top + h / 2 - t / 2, segs[6]) // g
+        val midY = top + h / 2f
+        hSeg(left, top, left + w, segs[0]) // a
+        vSeg(left + w - t, top + t * 0.35f, midY, segs[1]) // b
+        vSeg(left + w - t, midY, top + h - t * 0.35f, segs[2]) // c
+        hSeg(left, top + h - t, left + w, segs[3]) // d
+        vSeg(left, midY, top + h - t * 0.35f, segs[4]) // e
+        vSeg(left, top + t * 0.35f, midY, segs[5]) // f
+        hSeg(left, midY - t / 2f, left + w, segs[6]) // g
     }
 
     private fun drawDigital(c: Canvas, dial: Dial, size: Int, faceR: Float, time: Calendar, opts: DialSettings = DialSettings()) {
         val cx = size / 2f
         val cy = size / 2f
         val r = faceR
-        // Brown inner, smaller than the face so the gold case shows around it
         val inner = RectF(cx - r * 0.78f, cy - r * 0.72f, cx + r * 0.78f, cy + r * 0.72f)
-        c.drawRoundRect(inner, r * 0.16f, r * 0.16f, paint(0xFF4A2E1B.toInt()))
-        // Brand
-        val brand = paint(0xFFD8C49A.toInt(), r * 0.11f, bold = true)
-        c.drawText("DIAL", cx, inner.top + r * 0.22f, brand)
-        // LCD
+        c.drawRoundRect(inner, r * 0.16f, r * 0.16f, paint(0xFF422817.toInt()))
+        if (opts.brand) {
+            val brand = paint(0xFFDDC99E.toInt(), r * 0.105f, bold = true).apply { letterSpacing = 0.16f }
+            c.drawText("DIAL", cx, inner.top + r * 0.22f, brand)
+        }
         val lcd = RectF(inner.left + r * 0.10f, inner.top + r * 0.34f, inner.right - r * 0.10f, inner.bottom - r * 0.14f)
-        c.drawRoundRect(lcd, r * 0.08f, r * 0.08f, paint(0xFFCBB98A.toInt()))
-        // Time HH:MM (12h or 24h per Settings)
+        c.drawRoundRect(lcd, r * 0.08f, r * 0.08f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = LinearGradient(lcd.left, lcd.top, lcd.left, lcd.bottom,
+                intArrayOf(0xFFC2B180.toInt(), 0xFFD4C598.toInt()), floatArrayOf(0f, 1f), Shader.TileMode.CLAMP)
+        })
+        c.drawRoundRect(lcd, r * 0.08f, r * 0.08f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(120, 0, 0, 0)
+            style = Paint.Style.STROKE
+            strokeWidth = kotlin.math.max(size / 320f, 1f)
+        })
         val hh = hourString(time, opts.hour24)
         val mm = "%02d".format(time.get(Calendar.MINUTE))
-        val on = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF1A1A1A.toInt() }
-        val off = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(28, 0, 0, 0)
-        }
+        val on = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = 0xFF161816.toInt() }
+        val off = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = Color.argb(26, 0, 0, 0) }
         val dw = lcd.width() * 0.17f
-        val dh = lcd.height() * 0.72f
-        val gap = lcd.width() * 0.045f
+        val dh = lcd.height() * 0.70f
+        val gap = lcd.width() * 0.048f
         val total = dw * 4 + gap * 3
         var x = lcd.centerX() - total / 2
         val y = lcd.centerY() - dh / 2
@@ -976,11 +2131,10 @@ object DialRenderer {
             drawSegDigit(c, ch, x, y, dw, dh, on, off)
             x += dw + gap
         }
-        // Colon
         val colonX = lcd.centerX()
         val dotR = dw * 0.09f
-        c.drawCircle(colonX, lcd.centerY() - dh * 0.22f, dotR, on)
-        c.drawCircle(colonX, lcd.centerY() + dh * 0.22f, dotR, on)
+        c.drawCircle(colonX, lcd.centerY() - dh * 0.21f, dotR, on)
+        c.drawCircle(colonX, lcd.centerY() + dh * 0.21f, dotR, on)
     }
 
     // ---------- word clocks ----------
@@ -1123,24 +2277,26 @@ object DialRenderer {
 
     private fun drawWord(
         c: Canvas, dial: Dial, size: Int, faceR: Float, time: Calendar,
-        grid: List<String>, words: (Calendar) -> Set<Pair<Int, Int>>
+        grid: List<String>, words: (Calendar) -> Set<Pair<Int, Int>>,
+        opts: DialSettings = DialSettings()
     ) {
         val cx = size / 2f
         val cy = size / 2f
         val r = faceR
         val rect = RectF(cx - r, cy - r, cx + r, cy + r)
-        c.drawRoundRect(rect, r * 0.30f, r * 0.30f, paint(dial.face))
+        val isDark = luminance(dial.face) < 0.4f
+        val subRgb = if (isDark) 255 else 20
+        c.drawRoundRect(rect, r * 0.30f, r * 0.30f, dialSurfacePaint(cx, cy, r, dial.face, 1f))
         val lit = words(time)
         val rows = grid.size
         val cols = grid[0].length
-        // Grid takes the top ~76% of the face; period + date live below it.
         val gridTop = cy - r * 0.94f
         val gridHeight = r * 1.46f
         val cell = min(gridHeight / rows, (r * 1.84f) / cols)
         val litPaint = paint(dial.hands, cell * 0.62f, bold = true).apply {
-            setShadowLayer(cell * 0.45f, 0f, 0f, 0xFFB388FF.toInt())
+            setShadowLayer(cell * 0.42f, 0f, 0f, dial.accent)
         }
-        val dimPaint = paint(Color.argb(70, 255, 255, 255), cell * 0.62f, bold = true)
+        val dimPaint = paint(Color.argb(62, subRgb, subRgb, subRgb), cell * 0.62f, bold = true)
         val left = cx - (cols * cell) / 2
         for (row in 0 until rows) {
             for (col in 0 until cols) {
@@ -1154,11 +2310,10 @@ object DialRenderer {
                 )
             }
         }
-        // Divider, then period of day + date, glowing like the lit words.
         val divY = cy + r * 0.60f
-        val divPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(80, 255, 255, 255)
-            strokeWidth = size / 500f
+        val divPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(72, subRgb, subRgb, subRgb)
+            strokeWidth = kotlin.math.max(size / 500f, 0.8f)
         }
         c.drawLine(cx - r * 0.78f, divY, cx + r * 0.78f, divY, divPaint)
         val hour = time.get(Calendar.HOUR_OF_DAY)
@@ -1169,13 +2324,13 @@ object DialRenderer {
             else -> "NIGHT"
         }
         val periodPaint = paint(dial.hands, r * 0.13f, bold = true).apply {
-            setShadowLayer(r * 0.06f, 0f, 0f, 0xFFB388FF.toInt())
+            setShadowLayer(r * 0.05f, 0f, 0f, dial.accent)
             letterSpacing = 0.28f
         }
         c.drawText(period, cx, cy + r * 0.76f, periodPaint)
         val dateText = java.text.SimpleDateFormat("EEE dd MMM", java.util.Locale.ENGLISH)
             .format(time.time).uppercase(java.util.Locale.ENGLISH)
-        val datePaint = paint(Color.argb(160, 255, 255, 255), r * 0.085f, bold = true).apply {
+        val datePaint = paint(Color.argb(165, subRgb, subRgb, subRgb), r * 0.085f, bold = true).apply {
             letterSpacing = 0.18f
         }
         c.drawText(dateText, cx, cy + r * 0.92f, datePaint)
@@ -1187,13 +2342,13 @@ object DialRenderer {
         val cx = size / 2f
         val cy = size / 2f
         val r = faceR
-        // Same squircle face as every other dial
         val rect = RectF(cx - r, cy - r, cx + r, cy + r)
-        c.drawRoundRect(rect, r * 0.30f, r * 0.30f, paint(dial.face))
-        // Minute ticks along the top edge (kept inside the flat part of the top)
-        val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(160, 255, 255, 255)
-            strokeWidth = size / 300f
+        val isDark = luminance(dial.face) < 0.4f
+        val subRgb = if (isDark) 255 else 20
+        c.drawRoundRect(rect, r * 0.30f, r * 0.30f, dialSurfacePaint(cx, cy, r, dial.face, 1f))
+        val tick = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(155, subRgb, subRgb, subRgb)
+            strokeWidth = kotlin.math.max(size / 300f, 0.9f)
             strokeCap = Paint.Cap.ROUND
         }
         for (m in 0 until 60) {
@@ -1201,49 +2356,44 @@ object DialRenderer {
             val long = m % 5 == 0
             c.drawLine(x, rect.top + r * 0.06f, x, rect.top + r * (if (long) 0.16f else 0.11f), tick)
         }
-        // Big serif hour + minute, side by side
-        val serif = Typeface.SERIF
-        val numPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val numPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = dial.hands
             textSize = r * 0.52f
-            typeface = Typeface.create(serif, Typeface.BOLD)
+            typeface = chosenTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD))
             textAlign = Paint.Align.CENTER
         }
         val hh = hourString(time, opts.hour24)
         val mm = "%02d".format(time.get(Calendar.MINUTE))
         c.drawText(hh, cx - r * 0.45f, cy - r * 0.02f + numPaint.textSize * 0.35f, numPaint)
         c.drawText(mm, cx + r * 0.45f, cy - r * 0.02f + numPaint.textSize * 0.35f, numPaint)
-        // Centre mini analog dial below the digits
+        // Centre mini analog subdial
         val mcx = cx
         val mcy = cy + r * 0.45f
         val mr = r * 0.24f
-        val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(60, 255, 255, 255)
+        c.drawCircle(mcx, mcy, mr, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(72, subRgb, subRgb, subRgb)
             style = Paint.Style.STROKE
-            strokeWidth = size / 400f
-        }
-        c.drawCircle(mcx, mcy, mr, ring)
+            strokeWidth = kotlin.math.max(size / 380f, 0.9f)
+        })
         val hour = time.get(Calendar.HOUR_OF_DAY)
         val min = time.get(Calendar.MINUTE)
-        val sec = time.get(Calendar.SECOND)
-        drawHand(c, mcx, mcy, ((hour % 12) + min / 60.0) / 12.0 * 360.0, mr * 0.55f, size / 110f, dial.hands)
-        drawHand(c, mcx, mcy, min / 60.0 * 360.0, mr * 0.80f, size / 130f, dial.hands)
-        // Red second hand
-        drawHand(c, mcx, mcy, sec / 60.0 * 360.0, mr * 0.85f, size / 160f, dial.accent)
-        c.drawCircle(mcx, mcy, size / 130f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = dial.accent })
+        drawHand(c, mcx, mcy, ((hour % 12) + min / 60.0) / 12.0 * 360.0, mr * 0.56f, size / 110f, dial.hands)
+        drawHand(c, mcx, mcy, min / 60.0 * 360.0, mr * 0.80f, size / 135f, dial.hands)
+        c.drawCircle(mcx, mcy, size / 130f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = dial.accent })
     }
 
     private fun drawBigDigital(c: Canvas, dial: Dial, size: Int, faceR: Float, time: Calendar, opts: DialSettings = DialSettings()) {
         val cx = size / 2f
         val cy = size / 2f
         val r = faceR
-        // Same squircle face as every other dial
         val rect = RectF(cx - r, cy - r, cx + r, cy + r)
-        c.drawRoundRect(rect, r * 0.30f, r * 0.30f, paint(dial.face))
-        val numPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val isDark = luminance(dial.face) < 0.4f
+        val subRgb = if (isDark) 255 else 20
+        c.drawRoundRect(rect, r * 0.30f, r * 0.30f, dialSurfacePaint(cx, cy, r, dial.face, 1f))
+        val numPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = dial.hands
             textSize = r * 0.62f
-            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            typeface = chosenTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD))
             textAlign = Paint.Align.CENTER
         }
         val text = "${hourString(time, opts.hour24)}:%02d".format(time.get(Calendar.MINUTE))
@@ -1251,29 +2401,27 @@ object DialRenderer {
         val dateText = (java.text.SimpleDateFormat("EEEE, dd MMM", java.util.Locale.ENGLISH)
             .format(time.time).uppercase(java.util.Locale.ENGLISH) +
             if (!opts.hour24) " · " + if (time.get(Calendar.HOUR_OF_DAY) < 12) "AM" else "PM" else "")
-        val datePaint = paint(Color.argb(170, 255, 255, 255), r * 0.10f, bold = true).apply {
-            letterSpacing = 0.22f
+        val datePaint = paint(Color.argb(175, subRgb, subRgb, subRgb), r * 0.10f, bold = true).apply {
+            letterSpacing = 0.20f
         }
         c.drawText(dateText, cx, cy + r * 0.52f, datePaint)
     }
 
-    private fun drawDay(c: Canvas, dial: Dial, size: Int, faceR: Float, time: Calendar) {
+    private fun drawDay(c: Canvas, dial: Dial, size: Int, faceR: Float, time: Calendar, opts: DialSettings = DialSettings()) {
         val cx = size / 2f
         val cy = size / 2f
         val r = faceR
-        // Same squircle face as every other dial
         val rect = RectF(cx - r, cy - r, cx + r, cy + r)
-        c.drawRoundRect(rect, r * 0.30f, r * 0.30f, paint(dial.face))
+        c.drawRoundRect(rect, r * 0.30f, r * 0.30f, dialSurfacePaint(cx, cy, r, dial.face, 1f))
         val dayName = java.text.SimpleDateFormat("EEEE", java.util.Locale.ENGLISH)
             .format(time.time).uppercase(java.util.Locale.ENGLISH)
-        val dayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val dayPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = dial.hands
             textSize = r * 0.42f
-            typeface = Typeface.create(Typeface.SERIF, Typeface.NORMAL)
+            typeface = chosenTypeface(Typeface.create(Typeface.SERIF, Typeface.NORMAL))
             textAlign = Paint.Align.CENTER
             letterSpacing = 0.22f
         }
-        // Shrink until the whole day name fits inside the face (never clipped)
         var ts = r * 0.42f
         while (dayPaint.measureText(dayName) > r * 1.72f && ts > r * 0.16f) {
             ts *= 0.92f
@@ -1315,7 +2463,7 @@ object DialRenderer {
     }
 
     private fun drawMoonShadow(c: Canvas, cx: Float, cy: Float, R: Float, phase: Double) {
-        val night = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF12224A.toInt() }
+        val night = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = 0xFF12224A.toInt() }
         val waxing = phase < 0.5
         val k = cos(2 * Math.PI * phase).toFloat()      // 1 = new, -1 = full
         val disc = RectF(cx - R, cy - R, cx + R, cy + R)
@@ -1337,62 +2485,80 @@ object DialRenderer {
         val cx = size / 2f
         val cy = size / 2f
         val faceRect = RectF(cx - r, cy - r, cx + r, cy + r)
-        if (dial.squircle) c.drawRoundRect(faceRect, r * 0.30f, r * 0.30f, paint(dial.face))
-        else c.drawCircle(cx, cy, r, paint(dial.face))
-        // Faint guilloche rings + night half, clipped to the face
+        val ink = dial.hands
+        val isDark = luminance(dial.face) < 0.45f
+        val facePaint = dialSurfacePaint(cx, cy, r, dial.face, 1f)
+        if (dial.squircle) c.drawRoundRect(faceRect, r * 0.30f, r * 0.30f, facePaint)
+        else c.drawCircle(cx, cy, r, facePaint)
+
+        // Faint guilloche rings + night sky hemisphere, clipped to the face
         c.save()
         if (dial.squircle) c.clipPath(Path().apply { addRoundRect(faceRect, r * 0.30f, r * 0.30f, Path.Direction.CW) })
         else c.clipPath(Path().apply { addCircle(cx, cy, r, Path.Direction.CW) })
-        val g = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(26, 255, 255, 255)
+        val g = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = if (isDark) Color.argb(28, 255, 255, 255) else Color.argb(22, 0, 0, 0)
             style = Paint.Style.STROKE
-            strokeWidth = size / 500f
+            strokeWidth = kotlin.math.max(size / 500f, 0.7f)
         }
         var rr = r * 0.18f
         while (rr < r * 0.92f) {
             c.drawCircle(cx, cy, rr, g)
             rr += r * 0.055f
         }
-        val night = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF12224A.toInt() }
-        c.drawCircle(cx - r * 0.30f, cy + r * 0.08f, r * 0.52f, night)
+        val nightCx = cx - r * 0.30f
+        val nightCy = cy + r * 0.08f
+        c.drawCircle(nightCx, nightCy, r * 0.52f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = RadialGradient(nightCx, nightCy, r * 0.52f,
+                intArrayOf(0xFF1A2E62.toInt(), 0xFF0E1A3B.toInt()), floatArrayOf(0.4f, 1f), Shader.TileMode.CLAMP)
+        })
         c.restore()
-        // Moon disc with craters
+
+        // 3D lunar disc with subtle lunar glow, shaded craters, and spherical terminator
         val moonR = r * 0.30f
         val moonCx = cx - r * 0.30f
         val moonCy = cy + r * 0.08f
-        c.drawCircle(moonCx, moonCy, moonR, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFDCE8E4.toInt() })
-        val crater = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(60, 90, 120, 110) }
-        c.drawCircle(moonCx - moonR * 0.3f, moonCy - moonR * 0.25f, moonR * 0.16f, crater)
-        c.drawCircle(moonCx + moonR * 0.35f, moonCy + moonR * 0.1f, moonR * 0.12f, crater)
-        c.drawCircle(moonCx + moonR * 0.05f, moonCy + moonR * 0.4f, moonR * 0.10f, crater)
-        // Real phase shadow, clipped to the disc
+        c.drawCircle(moonCx, moonCy, moonR * 1.18f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = RadialGradient(moonCx, moonCy, moonR * 1.18f,
+                intArrayOf(Color.argb(75, 220, 236, 230), Color.TRANSPARENT), floatArrayOf(0.75f, 1f), Shader.TileMode.CLAMP)
+        })
+        c.drawCircle(moonCx, moonCy, moonR, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = RadialGradient(moonCx - moonR * 0.30f, moonCy - moonR * 0.30f, moonR * 1.4f,
+                intArrayOf(0xFFF0F5F3.toInt(), 0xFFD4E0DC.toInt(), 0xFFB0C0BB.toInt()),
+                floatArrayOf(0f, 0.65f, 1f), Shader.TileMode.CLAMP)
+        })
+        val crater = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = Color.argb(65, 85, 110, 102) }
+        c.drawCircle(moonCx - moonR * 0.30f, moonCy - moonR * 0.25f, moonR * 0.16f, crater)
+        c.drawCircle(moonCx + moonR * 0.35f, moonCy + moonR * 0.10f, moonR * 0.12f, crater)
+        c.drawCircle(moonCx + moonR * 0.05f, moonCy + moonR * 0.40f, moonR * 0.10f, crater)
         val phase = moonPhase(time)
         c.save()
         c.clipPath(Path().apply { addCircle(moonCx, moonCy, moonR, Path.Direction.CW) })
         drawMoonShadow(c, moonCx, moonCy, moonR, phase)
         c.restore()
-        // Minute track
-        val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(160, 255, 255, 255)
-            strokeWidth = size / 260f
-            strokeCap = Paint.Cap.ROUND
+
+        if (opts.minuteTrack) {
+            val tick = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(170, Color.red(ink), Color.green(ink), Color.blue(ink))
+                strokeWidth = kotlin.math.max(size / 260f, 0.9f)
+                strokeCap = Paint.Cap.ROUND
+            }
+            for (m in 0 until 60) {
+                val long = m % 5 == 0
+                val (x1, y1) = point(cx, cy, r * (if (long) 0.86f else 0.91f), m * 6.0)
+                val (x2, y2) = point(cx, cy, r * 0.95f, m * 6.0)
+                c.drawLine(x1, y1, x2, y2, tick)
+            }
         }
-        for (m in 0 until 60) {
-            val long = m % 5 == 0
-            val (x1, y1) = point(cx, cy, r * (if (long) 0.86f else 0.91f), m * 6.0)
-            val (x2, y2) = point(cx, cy, r * 0.95f, m * 6.0)
-            c.drawLine(x1, y1, x2, y2, tick)
-        }
-        // Hour numerals 12, 2, 4, 6, 8, 10
-        val numPaint = paint(Color.WHITE, r * 0.11f, bold = true)
+        val numPaint = paint(ink, r * 0.11f, bold = true)
         for (i in 0 until 6) {
             val v = if (i == 0) 12 else i * 2
             val (x, y) = point(cx, cy, r * 0.74f, i * 60.0)
-            c.drawText(v.toString(), x, y + numPaint.textSize * 0.35f, numPaint)
+            drawRaisedText(c, v.toString(), x, y + numPaint.textSize * 0.35f, numPaint, size, false)
         }
-        // DAY & NIGHT label, top
-        val label = paint(Color.argb(200, 255, 255, 255), r * 0.07f, bold = true).apply { letterSpacing = 0.18f }
-        c.drawText("DAY & NIGHT", cx, cy - r * 0.52f, label)
+        if (opts.brand) {
+            val label = paint(Color.argb(200, Color.red(ink), Color.green(ink), Color.blue(ink)), r * 0.07f, bold = true).apply { letterSpacing = 0.18f }
+            c.drawText("DAY & NIGHT", cx, cy - r * 0.52f, label)
+        }
         if (includeHands) drawMainHands(c, dial, size, r, time, opts)
     }
 
@@ -1400,19 +2566,22 @@ object DialRenderer {
         val cx = size / 2f
         val cy = size / 2f
         val faceRect = RectF(cx - r, cy - r, cx + r, cy + r)
-        c.drawRoundRect(faceRect, r * 0.30f, r * 0.30f, paint(dial.face))
-        // Red oval track
-        val track = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        c.drawRoundRect(faceRect, r * 0.30f, r * 0.30f, dialSurfacePaint(cx, cy, r, dial.face, 1f))
+        val track = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = dial.accent
             style = Paint.Style.STROKE
-            strokeWidth = size / 300f
+            strokeWidth = kotlin.math.max(size / 300f, 0.9f)
         }
         c.drawRoundRect(RectF(cx - r * 0.86f, cy - r * 0.86f, cx + r * 0.86f, cy + r * 0.86f), r * 0.26f, r * 0.26f, track)
-        // French hour words around the edge, each kept readable
-        val wordPaint = paint(dial.accent, r * 0.085f, bold = true).apply { letterSpacing = 0.08f }
+        c.save()
+        c.clipPath(Path().apply { addRoundRect(faceRect, r * 0.30f, r * 0.30f, Path.Direction.CW) })
+        val wordPaint = paint(dial.accent, r * 0.085f, bold = true).apply {
+            typeface = chosenTypeface(Typeface.create(Typeface.SERIF, Typeface.BOLD))
+            letterSpacing = 0.08f
+        }
         val words = arrayOf("DOUZE", "UNE", "DEUX", "TROIS", "QUATRE", "CINQ", "SIX", "SEPT", "HUIT", "NEUF", "DIX", "ONZE")
         for (i in 0 until 12) {
-            val (x, y) = point(cx, cy, r * 0.95f, i * 30.0)
+            val (x, y) = point(cx, cy, r * 0.88f, i * 30.0)
             val deg = i * 30f
             val rot = if (deg > 90f && deg < 270f) deg - 180f else deg
             c.save()
@@ -1421,19 +2590,19 @@ object DialRenderer {
             c.drawText(words[i], 0f, wordPaint.textSize * 0.35f, wordPaint)
             c.restore()
         }
-        // Red minute numbers on the inner track
+        c.restore()
         val mp = paint(dial.accent, r * 0.07f, bold = true)
         for (m in 1..12) {
             val v = if (m == 12) "60" else "%02d".format(m * 5)
             val (x, y) = point(cx, cy, r * 0.62f, m * 30.0)
             c.drawText(v, x, y + mp.textSize * 0.35f, mp)
         }
-        // Curved brand in the middle
-        val brand = paint(dial.accent, r * 0.075f, bold = true).apply { letterSpacing = 0.10f }
-        drawCurvedBrand(c, cx, cy, r, "SEMPER &", "ADHUC", brand)
-        // Atelier line at the bottom
-        val sub = paint(dial.accent, r * 0.055f, bold = true).apply { letterSpacing = 0.16f }
-        c.drawText("ATELIER FRANÇAIS", cx, cy + r * 0.78f, sub)
+        if (opts.brand) {
+            val brand = paint(dial.accent, r * 0.075f, bold = true).apply { letterSpacing = 0.10f }
+            drawCurvedBrand(c, cx, cy, r, "SEMPER &", "ADHUC", brand)
+            val sub = paint(dial.accent, r * 0.055f, bold = true).apply { letterSpacing = 0.16f }
+            c.drawText("ATELIER FRANÇAIS", cx, cy + r * 0.78f, sub)
+        }
         if (includeHands) drawMainHands(c, dial, size, r, time, opts)
     }
 
@@ -1441,70 +2610,84 @@ object DialRenderer {
         val cx = size / 2f
         val cy = size / 2f
         val faceRect = RectF(cx - r, cy - r, cx + r, cy + r)
-        if (dial.squircle) c.drawRoundRect(faceRect, r * 0.30f, r * 0.30f, paint(dial.face))
-        else c.drawCircle(cx, cy, r, paint(dial.face))
+        val facePaint = dialSurfacePaint(cx, cy, r, dial.face, 1f)
+        if (dial.squircle) c.drawRoundRect(faceRect, r * 0.30f, r * 0.30f, facePaint)
+        else c.drawCircle(cx, cy, r, facePaint)
+        val isDark = luminance(dial.face) < 0.4f
+        val subRgb = if (isDark) 255 else 20
         val hh = hourString(time, opts.hour24)
         val mm = "%02d".format(time.get(Calendar.MINUTE))
-        val hourPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val hourPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
             color = dial.hands
-            textSize = r * 0.78f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            textSize = r * 0.74f
+            typeface = chosenTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD))
             textAlign = Paint.Align.CENTER
         }
-        val minPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = dial.hands
-            textSize = r * 0.42f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        val minPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = dial.accent
+            textSize = r * 0.40f
+            typeface = chosenTypeface(Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL))
             textAlign = Paint.Align.CENTER
         }
-        c.drawText(hh, cx - r * 0.32f, cy + hourPaint.textSize * 0.28f, hourPaint)
-        c.drawText(mm, cx + r * 0.46f, cy + r * 0.18f, minPaint)
-        // Cloud icon, divider, day + date
-        val cloud = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(160, 0, 0, 0)
+        c.drawText(hh, cx - r * 0.30f, cy + hourPaint.textSize * 0.25f, hourPaint)
+        c.drawText(mm, cx + r * 0.45f, cy + r * 0.16f, minPaint)
+
+        // Cloud + optional cached temp, divider, day + date
+        val subAlpha = Color.argb(175, subRgb, subRgb, subRgb)
+        val cloud = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = subAlpha
             style = Paint.Style.STROKE
-            strokeWidth = size / 260f
+            strokeWidth = kotlin.math.max(size / 260f, 1f)
             strokeCap = Paint.Cap.ROUND
         }
         val ccx = cx - r * 0.40f
-        val ccy = cy + r * 0.66f
-        val cr = r * 0.09f
+        val ccy = cy + r * 0.65f
+        val cr = r * 0.085f
         c.drawCircle(ccx - cr * 0.5f, ccy, cr * 0.55f, cloud)
         c.drawCircle(ccx + cr * 0.4f, ccy - cr * 0.2f, cr * 0.7f, cloud)
         c.drawLine(ccx - cr, ccy + cr * 0.5f, ccx + cr, ccy + cr * 0.5f, cloud)
-        val div = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(120, 0, 0, 0)
-            strokeWidth = size / 300f
+        if (opts.showWeather) {
+            opts.weatherLine?.let { line ->
+                val temp = line.substringBefore(" ")
+                val wp = paint(subAlpha, r * 0.085f, bold = true)
+                c.drawText(temp, ccx + r * 0.17f, ccy + wp.textSize * 0.35f, wp)
+            }
         }
-        c.drawLine(cx - r * 0.16f, cy + r * 0.55f, cx - r * 0.16f, cy + r * 0.77f, div)
+        val div = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(110, subRgb, subRgb, subRgb)
+            strokeWidth = kotlin.math.max(size / 300f, 0.9f)
+        }
+        c.drawLine(cx - r * 0.06f, cy + r * 0.55f, cx - r * 0.06f, cy + r * 0.77f, div)
         val dayText = java.text.SimpleDateFormat("EEE d", java.util.Locale.ENGLISH).format(time.time).uppercase(java.util.Locale.ENGLISH)
-        val dayPaint = paint(Color.argb(170, 0, 0, 0), r * 0.11f, bold = true).apply { letterSpacing = 0.10f }
-        c.drawText(dayText, cx + r * 0.12f, cy + r * 0.70f, dayPaint)
+        val dayPaint = paint(subAlpha, r * 0.11f, bold = true).apply { letterSpacing = 0.10f }
+        c.drawText(dayText, cx + r * 0.24f, cy + r * 0.70f, dayPaint)
     }
 
     private fun drawSemper(c: Canvas, dial: Dial, size: Int, r: Float, time: Calendar, opts: DialSettings = DialSettings(), includeHands: Boolean = true) {
         val cx = size / 2f
         val cy = size / 2f
         val faceRect = RectF(cx - r, cy - r, cx + r, cy + r)
-        c.drawRoundRect(faceRect, r * 0.30f, r * 0.30f, paint(dial.face))
-        // Arabic numerals upright around the edge
-        val numPaint = paint(dial.hands, r * 0.13f, bold = false)
+        c.drawRoundRect(faceRect, r * 0.30f, r * 0.30f, dialSurfacePaint(cx, cy, r, dial.face, 1f))
+        val numPaint = paint(dial.hands, r * 0.13f, bold = false).apply {
+            typeface = chosenTypeface(Typeface.create(Typeface.SERIF, Typeface.NORMAL))
+        }
         for (i in 0 until 12) {
             val v = if (i == 0) 12 else i
             val (x, y) = point(cx, cy, r * 0.78f, i * 30.0)
-            c.drawText(v.toString(), x, y + numPaint.textSize * 0.35f, numPaint)
+            drawRaisedText(c, v.toString(), x, y + numPaint.textSize * 0.35f, numPaint, size, false)
         }
-        // Inner minute track: ticks + 00/05..55 numbers
-        val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(180, 0, 0, 0)
-            strokeWidth = size / 300f
-            strokeCap = Paint.Cap.ROUND
-        }
-        for (m in 0 until 60) {
-            val long = m % 5 == 0
-            val (x1, y1) = point(cx, cy, r * (if (long) 0.62f else 0.66f), m * 6.0)
-            val (x2, y2) = point(cx, cy, r * 0.70f, m * 6.0)
-            c.drawLine(x1, y1, x2, y2, tick)
+        if (opts.minuteTrack) {
+            val tick = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                color = Color.argb(180, Color.red(dial.hands), Color.green(dial.hands), Color.blue(dial.hands))
+                strokeWidth = kotlin.math.max(size / 300f, 0.9f)
+                strokeCap = Paint.Cap.ROUND
+            }
+            for (m in 0 until 60) {
+                val long = m % 5 == 0
+                val (x1, y1) = point(cx, cy, r * (if (long) 0.62f else 0.66f), m * 6.0)
+                val (x2, y2) = point(cx, cy, r * 0.70f, m * 6.0)
+                c.drawLine(x1, y1, x2, y2, tick)
+            }
         }
         val mp = paint(dial.hands, r * 0.065f, bold = true)
         for (m in 0 until 12) {
@@ -1512,53 +2695,104 @@ object DialRenderer {
             val (x, y) = point(cx, cy, r * 0.54f, m * 30.0)
             c.drawText(v, x, y + mp.textSize * 0.35f, mp)
         }
-        // Curved brand in the middle
-        val brand = paint(dial.hands, r * 0.075f, bold = true).apply { letterSpacing = 0.10f }
-        drawCurvedBrand(c, cx, cy, r, "SEMPER &", "ADHUC", brand)
-        val sub = paint(dial.hands, r * 0.05f, bold = true).apply { letterSpacing = 0.16f }
-        c.drawText("ATELIER FRANÇAIS", cx, cy + r * 0.92f, sub)
+        if (opts.brand) {
+            val brand = paint(dial.hands, r * 0.075f, bold = true).apply { letterSpacing = 0.10f }
+            drawCurvedBrand(c, cx, cy, r, "SEMPER &", "ADHUC", brand)
+            val sub = paint(dial.hands, r * 0.05f, bold = true).apply { letterSpacing = 0.16f }
+            c.drawText("ATELIER FRANÇAIS", cx, cy + r * 0.92f, sub)
+        }
         if (includeHands) drawMainHands(c, dial, size, r, time, opts)
     }
 
-    private fun drawSubdial(c: Canvas, cx: Float, cy: Float, sr: Float, size: Int, gold: Int, angleDeg: Double) {
-        val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(120, 212, 175, 55)
+    /** One Dual Time subdial: a complete little clock (hour + minute
+     * hands) for one location. */
+    private fun drawDualSubdial(c: Canvas, cx: Float, cy: Float, sr: Float, size: Int, gold: Int, handColor: Int, cal: Calendar) {
+        c.drawCircle(cx, cy, sr, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            shader = RadialGradient(cx, cy, sr,
+                intArrayOf(Color.argb(30, 255, 255, 255), Color.argb(12, 0, 0, 0)),
+                floatArrayOf(0.4f, 1f), Shader.TileMode.CLAMP)
+        })
+        val ring = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(170, Color.red(gold), Color.green(gold), Color.blue(gold))
             style = Paint.Style.STROKE
-            strokeWidth = size / 400f
+            strokeWidth = kotlin.math.max(size / 340f, 1f)
         }
         c.drawCircle(cx, cy, sr, ring)
-        val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(160, 212, 175, 55)
-            strokeWidth = size / 300f
+        val tick = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(190, Color.red(gold), Color.green(gold), Color.blue(gold))
+            strokeWidth = kotlin.math.max(size / 290f, 0.9f)
             strokeCap = Paint.Cap.ROUND
         }
         for (m in 0 until 12) {
-            val (x1, y1) = point(cx, cy, sr * 0.82f, m * 30.0)
+            val quarter = m % 3 == 0
+            val (x1, y1) = point(cx, cy, sr * if (quarter) 0.76f else 0.82f, m * 30.0)
             val (x2, y2) = point(cx, cy, sr * 0.94f, m * 30.0)
             c.drawLine(x1, y1, x2, y2, tick)
         }
-        drawHand(c, cx, cy, angleDeg, sr * 0.75f, size / 160f, gold)
-        c.drawCircle(cx, cy, size / 200f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = gold })
+        val minute = cal.get(Calendar.MINUTE)
+        val hour12 = cal.get(Calendar.HOUR) // 0..11, already 12-hour
+        val hourAngle = ((hour12 % 12) + minute / 60.0) / 12.0 * 360.0
+        val minuteAngle = (minute + cal.get(Calendar.SECOND) / 60.0) / 60.0 * 360.0
+        // Minute hand long and slim in gold, hour hand shorter and
+        // thicker in the dial's hand colour — readable at widget size.
+        drawHand(c, cx, cy, minuteAngle, sr * 0.82f, size / 210f, gold)
+        drawHand(c, cx, cy, hourAngle, sr * 0.56f, size / 130f, handColor)
+        c.drawCircle(cx, cy, size / 165f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = gold })
     }
 
-    private fun drawDual(c: Canvas, dial: Dial, size: Int, r: Float, time: Calendar) {
+    /** Dual Time (v3.1.1): TWO locations in the same watch — two
+     * complete subdial clocks side by side, each labelled with its
+     * city and its time in 12-hour format with AM/PM. Locations come
+     * from Studio (opts.dualZone1/2, "" = local); defaults are Local
+     * and London. Always 12-hour here, whatever the global setting. */
+    private fun drawDual(c: Canvas, dial: Dial, size: Int, r: Float, time: Calendar, opts: DialSettings = DialSettings()) {
         val cx = size / 2f
         val cy = size / 2f
         val faceRect = RectF(cx - r, cy - r, cx + r, cy + r)
-        c.drawRoundRect(faceRect, r * 0.30f, r * 0.30f, paint(dial.face))
-        // Gold dotted minute track around the edge
-        val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = dial.accent }
+        c.drawRoundRect(faceRect, r * 0.30f, r * 0.30f, dialSurfacePaint(cx, cy, r, dial.face, 1f))
+        val dot = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply { color = dial.accent }
         for (m in 0 until 60) {
-            val (x, y) = point(cx, cy, r * 0.88f, m * 6.0)
-            c.drawCircle(x, y, if (m % 5 == 0) size / 150f else size / 220f, dot)
+            val (x, y) = point(cx, cy, r * 0.90f, m * 6.0)
+            c.drawCircle(x, y, if (m % 5 == 0) size / 160f else size / 240f, dot)
         }
-        // Brand
-        val brand = paint(dial.accent, r * 0.075f, bold = true).apply { letterSpacing = 0.14f }
-        c.drawText("RAYMOND WEIL", cx, cy - r * 0.62f, brand)
-        val sub = paint(Color.argb(170, 212, 175, 55), r * 0.055f, bold = true).apply { letterSpacing = 0.20f }
-        c.drawText("GENEVE", cx, cy - r * 0.50f, sub)
-        // Left subdial: hours. Right subdial: minutes.
-        drawSubdial(c, cx - r * 0.38f, cy + r * 0.12f, r * 0.28f, size, dial.accent, ((time.get(Calendar.HOUR) % 12) + time.get(Calendar.MINUTE) / 60.0) / 12.0 * 360.0)
-        drawSubdial(c, cx + r * 0.38f, cy + r * 0.12f, r * 0.28f, size, dial.accent, time.get(Calendar.MINUTE) / 60.0 * 360.0)
+        val brand = paint(dial.hands, r * 0.085f, bold = true).apply { letterSpacing = 0.18f }
+        c.drawText("DUAL TIME", cx, cy - r * 0.66f, brand)
+        val sub = paint(Color.argb(175, Color.red(dial.hands), Color.green(dial.hands), Color.blue(dial.hands)), r * 0.052f, bold = true).apply { letterSpacing = 0.22f }
+        c.drawText("TWO CITIES · 12 HOUR", cx, cy - r * 0.52f, sub)
+
+        fun zoned(zoneId: String): Calendar {
+            val cal = Calendar.getInstance(
+                if (zoneId.isEmpty()) TimeZone.getDefault()
+                else TimeZone.getTimeZone(zoneId)
+            )
+            cal.timeInMillis = time.timeInMillis
+            return cal
+        }
+        fun time12(cal: Calendar): String {
+            val h = cal.get(Calendar.HOUR).let { if (it == 0) 12 else it }
+            val m = cal.get(Calendar.MINUTE)
+            val ampm = if (cal.get(Calendar.AM_PM) == Calendar.AM) "AM" else "PM"
+            return "%d:%02d %s".format(h, m, ampm)
+        }
+
+        val zones = listOf(opts.dualZone1, opts.dualZone2)
+        val subR = r * 0.30f
+        val subCy = cy + r * 0.02f
+        zones.forEachIndexed { i, zoneId ->
+            val subCx = cx + if (i == 0) -r * 0.40f else r * 0.40f
+            val cal = zoned(zoneId)
+            drawDualSubdial(c, subCx, subCy, subR, size, dial.accent, dial.hands, cal)
+            val city = paint(dial.hands, r * 0.072f, bold = true).apply { letterSpacing = 0.10f }
+            c.drawText(dualZoneLabel(zoneId).uppercase(), subCx, subCy + subR + r * 0.16f, city)
+            val digital = paint(dial.accent, r * 0.098f, bold = true)
+            c.drawText(time12(cal), subCx, subCy + subR + r * 0.32f, digital)
+        }
+        // Slim divider between the two cities.
+        val divider = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            color = Color.argb(70, Color.red(dial.accent), Color.green(dial.accent), Color.blue(dial.accent))
+            strokeWidth = kotlin.math.max(size / 420f, 0.8f)
+            strokeCap = Paint.Cap.ROUND
+        }
+        c.drawLine(cx, subCy - subR, cx, subCy + subR + r * 0.30f, divider)
     }
 }
